@@ -38,11 +38,13 @@ impl MsMask {
     }
 }
 
-fn is_spectral(cb: u8) -> bool {
-    (1..=11).contains(&cb)
+/// True for bands with no noise or intensity coding (zero bands included).
+fn plain(cb: u8) -> bool {
+    cb < NOISE_HCB
 }
 
-/// Applies mid/side decoding to bands where it is signalled and both channels carry spectral data.
+/// Applies mid/side decoding to bands where it is signalled and neither channel uses noise or
+/// intensity coding.
 pub(crate) fn mid_side(l: &mut Ics, r: &mut Ics, ms: &MsMask) {
     if ms.present == 0 {
         return;
@@ -51,7 +53,7 @@ pub(crate) fn mid_side(l: &mut Ics, r: &mut Ics, ms: &MsMask) {
     for_each_band(&info, |i, range| {
         let lt = l.band_type.get(i).copied().unwrap_or(0);
         let rt = r.band_type.get(i).copied().unwrap_or(0);
-        if !ms.used(i) || !is_spectral(lt) || !is_spectral(rt) {
+        if !ms.used(i) || !plain(lt) || !plain(rt) {
             return;
         }
         if let (Some(a), Some(b)) = (l.coef.get_mut(range.clone()), r.coef.get_mut(range)) {

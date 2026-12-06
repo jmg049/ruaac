@@ -131,3 +131,195 @@ pub fn diff(a: &[f32], b: &[f32]) -> Diff {
     let snr_db = if err == 0.0 { f64::INFINITY } else { 10.0 * (sig / err).log10() };
     Diff { max_abs, snr_db, len_a: a.len(), len_b: b.len() }
 }
+
+/// Reorders the channels of `theirs` (interleaved) to best match `ours`: ffmpeg outputs its own
+/// channel order while ruaac keeps the AAC element order.
+pub fn match_channels(ours: &[f32], theirs: &[f32], channels: usize) -> Vec<f32> {
+    if channels == 1 {
+        return theirs.to_vec();
+    }
+    let frames = ours.len().min(theirs.len()) / channels;
+    let err = |a: usize, b: usize| -> f64 {
+        (0..frames).map(|n| ((ours[n * channels + a] - theirs[n * channels + b]) as f64).powi(2)).sum()
+    };
+    let mut map = vec![0; channels];
+    let mut used = vec![false; channels];
+    for a in 0..channels {
+        let best = (0..channels).filter(|&b| !used[b]).min_by(|&x, &y| err(a, x).total_cmp(&err(a, y))).unwrap();
+        used[best] = true;
+        map[a] = best;
+    }
+    let total = theirs.len() / channels;
+    let mut out = Vec::with_capacity(theirs.len());
+    for n in 0..total {
+        for a in 0..channels {
+            out.push(theirs[n * channels + map[a]]);
+        }
+    }
+    out
+}
+
+fn be32(b: &[u8]) -> u32 {
+    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+}
+
+/// Child boxes of a box payload: (type, payload).
+fn boxes(data: &[u8]) -> Vec<([u8; 4], &[u8])> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos + 8 <= data.len() {
+        let mut size = be32(&data[pos..]) as usize;
+        let kind: [u8; 4] = data[pos + 4..pos + 8].try_into().unwrap();
+        let mut header = 8;
+        if size == 1 {
+            size = u64::from_be_bytes(data[pos + 8..pos + 16].try_into().unwrap()) as usize;
+            header = 16;
+        } else if size == 0 {
+            size = data.len() - pos;
+        }
+        out.push((kind, &data[pos + header..pos + size]));
+        pos += size;
+    }
+    out
+}
+
+fn child<'a>(data: &'a [u8], path: &[&[u8; 4]]) -> &'a [u8] {
+    let mut cur = data;
+    for kind in path {
+        cur = boxes(cur).into_iter().find(|(k, _)| k == *kind).unwrap_or_else(|| panic!("no {:?}", kind)).1;
+    }
+    cur
+}
+
+/// Reads an MPEG-4 descriptor length (up to four 7-bit groups).
+fn desc_len(d: &[u8], pos: &mut usize) -> usize {
+    let mut len = 0;
+    for _ in 0..4 {
+        let b = d[*pos];
+        *pos += 1;
+        len = (len << 7) | (b & 0x7F) as usize;
+        if b & 0x80 == 0 {
+            break;
+        }
+    }
+    len
+}
+
+/// The AudioSpecificConfig and access units of the first audio track of an MP4 file.
+pub fn mp4_access_units(file: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let moov = child(file, &[b"moov"]);
+    let trak = boxes(moov)
+        .into_iter()
+        .filter(|(k, _)| k == b"trak")
+        .map(|(_, t)| t)
+        .find(|t| &child(t, &[b"mdia", b"hdlr"])[8..12] == b"soun")
+        .unwrap();
+    let stbl = child(trak, &[b"mdia", b"minf", b"stbl"]);
+    // stsd: version/flags, count, then the mp4a sample entry (28 bytes of fields before children).
+    let stsd = child(stbl, &[b"stsd"]);
+    let entry = boxes(&stsd[8..])[0].1;
+    let esds = child(&entry[28..], &[b"esds"]);
+    // Walk descriptors: ES_Descriptor (3) > DecoderConfigDescriptor (4) > DecoderSpecificInfo (5).
+    let d = &esds[4..];
+    let mut pos = 0;
+    assert_eq!(d[pos], 3);
+    pos += 1;
+    desc_len(d, &mut pos);
+    let flags = d[pos + 2];
+    pos += 3;
+    if flags & 0x80 != 0 {
+        pos += 2;
+    }
+    if flags & 0x40 != 0 {
+        pos += 1 + d[pos] as usize;
+    }
+    if flags & 0x20 != 0 {
+        pos += 2;
+    }
+    assert_eq!(d[pos], 4);
+    pos += 1;
+    desc_len(d, &mut pos);
+    pos += 13;
+    assert_eq!(d[pos], 5);
+    pos += 1;
+    let len = desc_len(d, &mut pos);
+    let asc = d[pos..pos + len].to_vec();
+
+    let stsz = child(stbl, &[b"stsz"]);
+    let fixed = be32(&stsz[4..]) as usize;
+    let count = be32(&stsz[8..]) as usize;
+    let sizes: Vec<usize> =
+        (0..count).map(|i| if fixed != 0 { fixed } else { be32(&stsz[12 + 4 * i..]) as usize }).collect();
+    let offsets: Vec<u64> = if let Some((_, stco)) = boxes(stbl).into_iter().find(|(k, _)| k == b"stco") {
+        (0..be32(&stco[4..]) as usize).map(|i| be32(&stco[8 + 4 * i..]) as u64).collect()
+    } else {
+        let co64 = child(stbl, &[b"co64"]);
+        (0..be32(&co64[4..]) as usize).map(|i| u64::from_be_bytes(co64[8 + 8 * i..16 + 8 * i].try_into().unwrap())).collect()
+    };
+    let stsc = child(stbl, &[b"stsc"]);
+    let runs: Vec<(usize, usize)> = (0..be32(&stsc[4..]) as usize)
+        .map(|i| (be32(&stsc[8 + 12 * i..]) as usize, be32(&stsc[12 + 12 * i..]) as usize))
+        .collect();
+    let mut aus = Vec::with_capacity(count);
+    let mut sample = 0;
+    for (chunk, &off) in offsets.iter().enumerate() {
+        let per = runs.iter().rev().find(|(first, _)| *first <= chunk + 1).unwrap().1;
+        let mut p = off as usize;
+        for _ in 0..per {
+            if sample == count {
+                break;
+            }
+            aus.push(file[p..p + sizes[sample]].to_vec());
+            p += sizes[sample];
+            sample += 1;
+        }
+    }
+    assert_eq!(aus.len(), count);
+    (asc, aus)
+}
+
+/// Decodes raw access units with ruaac. Returns (channels, interleaved samples).
+pub fn ruaac_decode_aus(asc: &[u8], aus: &[Vec<u8>]) -> (usize, Vec<f32>) {
+    let config = AudioSpecificConfig::parse(asc).unwrap();
+    let mut dec = AacDecoder::new(&config).unwrap();
+    let channels = dec.channels();
+    let mut planar = vec![0.0f32; channels * 1024];
+    let mut out = Vec::new();
+    for (i, au) in aus.iter().enumerate() {
+        let info = dec.decode(au, &mut planar).unwrap_or_else(|e| panic!("access unit {i}: {e}"));
+        for n in 0..info.samples {
+            for c in 0..channels {
+                out.push(planar[c * 1024 + n]);
+            }
+        }
+    }
+    (channels, out)
+}
+
+/// Encodes to an MP4 (M4A) file, unless it already exists.
+pub fn encode_mp4(name: &str, input_args: &[&str], encoder_args: &[&str]) -> PathBuf {
+    let path = scratch().join(format!("{name}.m4a"));
+    if !path.exists() {
+        let tmp = scratch().join(format!("{name}.tmp.m4a"));
+        let mut args: Vec<&str> = input_args.to_vec();
+        args.extend_from_slice(&["-c:a", "aac"]);
+        args.extend_from_slice(encoder_args);
+        args.extend_from_slice(&["-f", "mp4", tmp.to_str().unwrap()]);
+        ffmpeg(&args);
+        std::fs::rename(&tmp, &path).unwrap();
+    }
+    path
+}
+
+/// Decodes an MP4 with ffmpeg without applying the edit list, so every access unit's output is
+/// kept (the same samples ruaac returns).
+pub fn ffmpeg_decode_mp4_raw(path: &Path) -> Vec<f32> {
+    let out = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-ignore_editlist", "1", "-c:a", "aac", "-i"])
+        .arg(path)
+        .args(["-f", "f32le", "-c:a", "pcm_f32le", "-"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    out.stdout.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
+}
