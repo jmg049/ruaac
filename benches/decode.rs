@@ -8,6 +8,9 @@
 //!
 //! `cargo bench --bench decode`
 
+// `criterion_group!` generates an undocumented function.
+#![allow(missing_docs)]
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -143,9 +146,5 @@ fn bench(c: &mut Criterion) {
     }
 }
 
-criterion_group!(
-    #[allow(missing_docs)]
-    benches,
-    bench
-);
+criterion_group!(benches, bench);
 criterion_main!(benches);
