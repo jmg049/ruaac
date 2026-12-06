@@ -1,0 +1,54 @@
+[package]
+name = "ruaac"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+authors = ["Jack Geraghty <jgeraghty049@gmail.com>"]
+license = "MIT"
+readme = "README.md"
+description = "A pure-Rust AAC-LC decoder for raw access units (ISO/IEC 14496-3). No FFI, no_std + alloc."
+repository = "https://github.com/jmg049/ruaac"
+documentation = "https://docs.rs/ruaac"
+keywords = ["aac", "audio", "codec", "decoder", "mpeg4"]
+categories = ["multimedia::audio", "multimedia::encoding", "no-std"]
+exclude = ["/tests/*", "/benches/*", "/tools/*", "/fuzz/*", "/target/*"]
+
+[lib]
+name = "ruaac"
+
+[dependencies]
+
+[dev-dependencies]
+criterion = { version = "0.5", default-features = false }
+
+[[bench]]
+name = "decode"
+harness = false
+
+[lints.rust]
+missing_docs = "warn"
+# `unsafe` is denied by default and only allowed at explicitly annotated sites,
+# each with a `// SAFETY:` proof and an entry in docs/unsafe.md.
+unsafe_code = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+missing_panics_doc = "warn"
+missing_errors_doc = "warn"
+must_use_candidate = "warn"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+indexing_slicing = "deny"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+
+[profile.bench]
+lto = "fat"
+codegen-units = 1
