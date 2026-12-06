@@ -1,6 +1,8 @@
 //! Sample-by-sample comparison with ffmpeg's native AAC decoder on ffmpeg-encoded streams.
 //! Skipped when ffmpeg is not installed.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+
 mod common;
 
 use common::*;

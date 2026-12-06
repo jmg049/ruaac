@@ -19,6 +19,8 @@ const LONG_BITS: u32 = 9;
 /// `log2` of the short FFT size (64).
 const SHORT_BITS: u32 = 6;
 
+// Evaluated at compile time only.
+#[allow(clippy::indexing_slicing)]
 const fn bit_reverse_table<const N: usize>(bits: u32) -> [u16; N] {
     let mut t = [0u16; N];
     let mut i = 0;

@@ -181,7 +181,7 @@ impl AacDecoder {
     /// let mut decoder = ruaac::AacDecoder::new(&config)?;
     /// let mut pcm = vec![0.0f32; 1024];
     /// // A single channel element of silence followed by the END element.
-    /// let info = decoder.decode(&[0x01, 0x18, 0x20, 0x07], &mut pcm)?;
+    /// let info = decoder.decode(&[0x00, 0x00, 0x00, 0x07], &mut pcm)?;
     /// assert_eq!((info.samples, info.channels), (1024, 1));
     /// # Ok(()) }
     /// ```

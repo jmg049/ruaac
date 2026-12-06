@@ -20,6 +20,8 @@ pub(crate) const FIRST_BITS: u32 = 9;
 const LINK: u32 = 1 << 31;
 
 /// Number of entries of the two-level table for `book` (first level plus every second level).
+// Evaluated at compile time only: an out-of-range index is a build error, not a panic.
+#[allow(clippy::indexing_slicing)]
 const fn table_size(book: &[(u32, u8)]) -> usize {
     let sub = sub_widths(book);
     let mut size = 1usize << FIRST_BITS;
@@ -35,6 +37,8 @@ const fn table_size(book: &[(u32, u8)]) -> usize {
 
 /// For each first-level index, the second-level width needed by the codes longer than
 /// [`FIRST_BITS`] that start with it (zero if none).
+// Evaluated at compile time only: an out-of-range index is a build error, not a panic.
+#[allow(clippy::indexing_slicing)]
 const fn sub_widths(book: &[(u32, u8)]) -> [u8; 1 << FIRST_BITS] {
     let mut sub = [0u8; 1 << FIRST_BITS];
     let mut i = 0;
@@ -54,6 +58,8 @@ const fn sub_widths(book: &[(u32, u8)]) -> [u8; 1 << FIRST_BITS] {
 }
 
 /// Builds the two-level table of `book`; `N` must be `table_size(book)`.
+// Evaluated at compile time only: an out-of-range index is a build error, not a panic.
+#[allow(clippy::indexing_slicing)]
 const fn build<const N: usize>(book: &[(u32, u8)]) -> [u32; N] {
     let mut table = [0u32; N];
     let sub = sub_widths(book);

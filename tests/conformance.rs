@@ -10,6 +10,8 @@
 //! where the standard does not. Streams that use features ruaac does not implement (960-sample
 //! frames, coupling channel elements, more than eight channels) are listed, not failed.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+
 mod common;
 
 use common::*;

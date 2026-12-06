@@ -12,7 +12,7 @@
 //! let mut decoder = AacDecoder::new(&config)?;
 //! let mut pcm = vec![0.0f32; decoder.channels() * decoder.frame_length()];
 //! // An access unit holding one channel pair element of silence and the END element.
-//! let silent_frame = [0x21, 0x00, 0x49, 0x90, 0x02, 0x19, 0x00, 0x23, 0x80];
+//! let silent_frame = [0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0E];
 //! let info = decoder.decode(&silent_frame, &mut pcm)?;
 //! assert_eq!(info.samples, 1024);
 //! let left = &pcm[..1024];

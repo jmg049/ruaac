@@ -2,7 +2,7 @@
 //!
 //! Container parsing here exists only for tests; the crate itself takes raw access units.
 
-#![allow(dead_code)]
+#![allow(dead_code, clippy::needless_range_loop, clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
