@@ -376,3 +376,111 @@ impl AacDecoder {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Splits the ADTS fixture into raw data blocks.
+    fn fixture_frames(data: &[u8]) -> (AudioSpecificConfig, Vec<&[u8]>) {
+        let mut frames = Vec::new();
+        let mut pos = 0;
+        let mut config = None;
+        while pos + 7 <= data.len() {
+            let h = &data[pos..];
+            let len = (usize::from(h[3] & 3) << 11) | (usize::from(h[4]) << 3) | (usize::from(h[5]) >> 5);
+            let header = if h[1] & 1 == 1 { 7 } else { 9 };
+            if config.is_none() {
+                config = Some(
+                    AudioSpecificConfig::from_adts(h[2] >> 6, (h[2] >> 2) & 15, ((h[2] & 1) << 2) | (h[3] >> 6)).unwrap(),
+                );
+            }
+            frames.push(&data[pos + header..pos + len]);
+            pos += len;
+        }
+        (config.unwrap(), frames)
+    }
+
+    /// Decodes real access units (long and short windows, TNS, M/S, PNS), which runs every
+    /// `unsafe` kernel; small enough for Miri.
+    #[test]
+    fn decodes_fixture_frames() {
+        for data in [
+            &include_bytes!("../../tests/fixtures/stereo_44100_nopns.aac")[..],
+            &include_bytes!("../../tests/fixtures/mono_44100_pns.aac")[..],
+        ] {
+            let (config, frames) = fixture_frames(data);
+            let mut dec = AacDecoder::new(&config).unwrap();
+            let mut pcm = vec![0.0f32; dec.channels() * FRAME_LENGTH];
+            let take = if cfg!(miri) { 3 } else { frames.len() };
+            let mut energy = 0.0f64;
+            for f in frames.iter().take(take) {
+                dec.decode(f, &mut pcm).unwrap();
+                energy += pcm.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>();
+            }
+            assert!(energy > 0.0);
+        }
+    }
+
+    #[test]
+    fn rejects_coupling_channel_element() {
+        let config = AudioSpecificConfig::from_adts(1, 3, 1).unwrap();
+        let mut dec = AacDecoder::new(&config).unwrap();
+        let mut pcm = vec![0.0f32; FRAME_LENGTH];
+        // id 2 (CCE)
+        assert_eq!(dec.decode(&[0x40, 0, 0, 0], &mut pcm), Err(DecodeError::Unsupported(Unsupported::CouplingChannel)));
+    }
+
+    #[test]
+    fn detects_implicit_sbr_in_fill_element() {
+        let config = AudioSpecificConfig::from_adts(1, 3, 1).unwrap();
+        let mut dec = AacDecoder::new(&config).unwrap();
+        let mut pcm = vec![0.0f32; FRAME_LENGTH];
+        // silent SCE, FIL with count 1 and extension type 13 (SBR), END
+        let mut w = crate::bits::BitWriter::new();
+        w.write(0, 3);
+        w.write(0, 4);
+        w.write(0, 8 + 1 + 2 + 1 + 6 + 1 + 3);
+        w.write(6, 3);
+        w.write(1, 4);
+        w.write(13 << 4, 8);
+        w.write(7, 3);
+        let au = w.finish();
+        let info = dec.decode(&au, &mut pcm).unwrap();
+        assert_eq!(info.sbr, SbrStatus::NotDecoded);
+        assert_eq!(dec.decode(&[0x00, 0x00, 0x00, 0x07], &mut pcm).unwrap().sbr, SbrStatus::Absent);
+    }
+
+    #[test]
+    fn pce_in_stream_sets_the_layout() {
+        let config = AudioSpecificConfig::from_adts(1, 3, 0).unwrap();
+        let mut dec = AacDecoder::new(&config).unwrap();
+        assert_eq!(dec.channels(), 0);
+        let mut pcm = vec![0.0f32; 2 * FRAME_LENGTH];
+        assert_eq!(dec.decode(&[0x00, 0x00, 0x00, 0x07], &mut pcm), Err(DecodeError::MissingLayout));
+        // PCE with one front CPE, then a silent CPE, then END.
+        let mut w = crate::bits::BitWriter::new();
+        w.write(5, 3);
+        w.write(0, 4); // tag
+        w.write(1, 2); // object type LC
+        w.write(3, 4); // sampling index
+        w.write(1, 4); // front
+        w.write(0, 4 + 4 + 2 + 3 + 4); // side, back, lfe, assoc, cc
+        w.write(0, 3); // mixdowns
+        w.write(1, 1); // is_cpe
+        w.write(0, 4); // tag
+        let pad = (8 - w.len_bits() % 8) % 8;
+        w.write(0, pad as u32);
+        w.write(0, 8); // comment bytes
+        w.write(1, 3); // CPE
+        w.write(0, 4);
+        w.write(0, 1);
+        for _ in 0..2 {
+            w.write(0, 8 + 1 + 2 + 1 + 6 + 1 + 3);
+        }
+        w.write(7, 3);
+        let info = dec.decode(&w.finish(), &mut pcm).unwrap();
+        assert_eq!(info.channels, 2);
+        assert_eq!(dec.channel_layout(), &[ChannelPosition::FrontLeft, ChannelPosition::FrontRight]);
+    }
+}

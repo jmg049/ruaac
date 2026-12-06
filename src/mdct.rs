@@ -185,6 +185,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)] // the O(N^2) reference is too slow under Miri
     fn long_matches_direct_formula() {
         let mut im = Imdct::new();
         for seed in 1..4 {
@@ -198,6 +199,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn short_matches_direct_formula() {
         let mut im = Imdct::new();
         for seed in 1..4 {

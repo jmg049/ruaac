@@ -1,0 +1,103 @@
+# ruaac
+
+[![MSRV](https://img.shields.io/badge/rustc-1.85%2B-orange.svg)](https://blog.rust-lang.org/2025/02/20/Rust-1.85.0.html)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+A pure-Rust AAC-LC decoder ([ISO/IEC 14496-3](https://www.iso.org/standard/76383.html)) for raw
+access units: the payload of an MP4 sample or an ADTS frame. No C, no FFI, `no_std` + `alloc`,
+no dependencies.
+
+> Passes the ISO/IEC 14496-26 AAC-LC conformance streams it supports, and matches ffmpeg's native
+> decoder sample for sample (within 6e-7) on a corpus of music, speech and test signals.
+
+## Overview
+
+- Decodes AAC-LC completely: single channel, channel pair and LFE elements, every window sequence
+  and both window shapes, all eleven spectral codebooks with escapes, pulse data, TNS, mid/side
+  and intensity stereo, perceptual noise substitution, and channel layouts up to 7.1 (channel
+  configurations 1 to 7, 11, 12 and 14, or a program config element).
+- HE-AAC (SBR, PS) streams decode as their AAC-LC core at the core sampling rate, and the decoder
+  reports that SBR data was present and not applied. Coupling channel elements, AAC Main, LTP, SSR,
+  960-sample frames and the error-resilient and low-delay object types return an `Unsupported`
+  error.
+- Containers are not this crate's business: MP4/M4A, ADTS and CAF parsing belong to the caller
+  (in this workspace, `audio_samples_io`).
+- Untrusted input never panics. Every length, band limit, codebook number, escape, pulse position
+  and filter order is checked once while parsing; the dequantiser, TNS filter and IMDCT then run
+  without checks. `unsafe` is limited to four proven sites ([`docs/unsafe.md`](docs/unsafe.md)),
+  all exercised under Miri. Fuzz targets cover config parsing and access-unit decoding.
+- Needs Rust 1.85 or newer.
+
+## Use
+
+```toml
+[dependencies]
+ruaac = "0.1"
+```
+
+```rust
+use ruaac::{AacDecoder, AudioSpecificConfig};
+
+// From the AudioSpecificConfig of an MP4 `esds` box (here: LC, 44.1 kHz, stereo) ...
+let config = AudioSpecificConfig::parse(&[0x12, 0x10])?;
+// ... or from the fields of an ADTS header: profile, sampling index, channel configuration.
+let config = AudioSpecificConfig::from_adts(1, 4, 2)?;
+
+let mut decoder = AacDecoder::new(&config)?;
+let mut pcm = vec![0.0f32; decoder.channels() * decoder.frame_length()];
+for access_unit in access_units {
+    let info = decoder.decode(access_unit, &mut pcm)?;
+    // pcm holds planar f32: channel c in pcm[c * 1024..(c + 1) * 1024]
+}
+```
+
+Output is planar `f32` in AAC channel order; `decoder.channel_layout()` names each channel
+(for 5.1: centre, left, right, back left, back right, LFE).
+
+### Gapless playback and seeking
+
+The decoder returns 1024 samples per channel for every access unit, the first included. Encoders
+delay their input (ffmpeg by 1024 samples, Apple by 2112); the container records that priming and
+the end padding (`iTunSMPB` or an MP4 edit list), and the container layer trims them.
+
+To seek, call `reset()`, decode `SEEK_PREROLL_FRAMES` (one) access unit before the target and
+discard its output. From then on the output equals a decode from the start of the stream, except in
+noise-substituted (PNS) bands, which hold different noise of the same energy.
+
+### Perceptual noise substitution
+
+PNS bands are filled from a deterministic generator, so a stream always decodes to the same
+samples. The generator is the one ffmpeg's native decoder uses, so ruaac matches ffmpeg in noise
+bands too, except where a stream signals correlated noise in a channel pair, which ruaac decodes as
+the standard defines and ffmpeg does not. Against any other decoder (the ISO reference, fdk-aac,
+Apple's) noise bands cannot match sample for sample; only their energy can.
+
+## Conformance and accuracy
+
+Checked against the ISO/IEC 14496-26 conformance bitstreams (the free `compressedMp4` and
+`referencesWav` packages; not committed, see `tests/conformance.rs`): every AAC-LC stream with
+1024-sample frames, eight channels or fewer and no coupling channels decodes, and those with
+reference waveforms meet the standard's 16-bit accuracy criteria with large margins (RMS error
+about 3.5e-8 of full scale against a limit of 8.8e-6). The two PNS streams match ffmpeg instead,
+as explained above.
+
+Against ffmpeg's native decoder on ffmpeg-encoded streams (8 to 96 kHz, mono to 7.1, 32 to
+320 kb/s, ADTS and MP4, synthetic signals, music and speech): maximum absolute difference 6e-7,
+about 135 dB SNR. `cargo test` runs these comparisons when ffmpeg is installed.
+
+## Performance
+
+See the table in the CHANGELOG entry for the release; `cargo bench --bench decode` decodes ten
+minutes of stereo 44.1 kHz AAC-LC at 128 kb/s from memory and runs `ffmpeg -i file.aac -f f32le -`
+on the same file in the same run.
+
+## Patents
+
+The MPEG-2 and MPEG-4 AAC-LC patents from the 1990s have expired in most jurisdictions. Some
+HE-AAC (SBR and PS) patents may still be in force; this crate implements AAC-LC only and does not
+apply SBR or PS. Via LA still licenses AAC; check your own situation if you ship a product.
+
+## License
+
+MIT, see [LICENSE](LICENSE). The Huffman codebooks and scalefactor band tables are the values of
+ISO/IEC 14496-3, read from the reference software published with ISO/IEC 14496-5.
