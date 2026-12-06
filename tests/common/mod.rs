@@ -323,3 +323,38 @@ pub fn ffmpeg_decode_mp4_raw(path: &Path) -> Vec<f32> {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     out.stdout.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
 }
+
+/// Reads a PCM WAV (16 or 24-bit integer, or 32-bit float). Returns (channels, interleaved samples
+/// in [-1, 1]).
+pub fn read_wav(path: &Path) -> (usize, Vec<f32>) {
+    let data = std::fs::read(path).unwrap();
+    assert_eq!(&data[0..4], b"RIFF");
+    let mut pos = 12;
+    let (mut channels, mut bits, mut format) = (0usize, 0u16, 0u16);
+    while pos + 8 <= data.len() {
+        let id = &data[pos..pos + 4];
+        let size = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let body = &data[pos + 8..(pos + 8 + size).min(data.len())];
+        if id == b"fmt " {
+            format = u16::from_le_bytes([body[0], body[1]]);
+            channels = u16::from_le_bytes([body[2], body[3]]) as usize;
+            bits = u16::from_le_bytes([body[14], body[15]]);
+            if format == 0xFFFE {
+                format = u16::from_le_bytes([body[24], body[25]]);
+            }
+        } else if id == b"data" {
+            let samples = match (format, bits) {
+                (1, 16) => body.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect(),
+                (1, 24) => body
+                    .chunks_exact(3)
+                    .map(|b| (i32::from_le_bytes([0, b[0], b[1], b[2]]) >> 8) as f32 / 8_388_608.0)
+                    .collect(),
+                (3, 32) => body.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect(),
+                other => panic!("unsupported wav format {other:?}"),
+            };
+            return (channels, samples);
+        }
+        pos += 8 + size + (size & 1);
+    }
+    panic!("no data chunk");
+}
