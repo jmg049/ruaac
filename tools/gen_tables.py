@@ -94,34 +94,18 @@ def main():
     parts.append("/// `q^(4/3)` for `q` in `0..=8191`.")
     parts.append(emit("POW43", [q ** (4.0 / 3.0) for q in range(8192)]))
 
-    # Rotation factors exp(-i*pi*(k + 1/4)/m) for the DCT-IV of size m = N/2,
-    # stored as interleaved (cos, -sin) pairs for k in 0..m/2.
-    for name, n in (("ROT_LONG", 2048), ("ROT_SHORT", 256)):
+    # DCT-IV rotation factors for size m = N/2, k in 0..m/2, real and imaginary parts in separate
+    # arrays: pre-rotation exp(-i*pi*(k + 1/4)/m), post-rotation exp(-i*pi*k/m).
+    for tag, n in (("LONG", 2048), ("SHORT", 256)):
         m = n // 2
-        vals = []
-        for k in range(m // 2):
-            a = math.pi * (k + 0.25) / m
-            vals.append(math.cos(a))
-            vals.append(-math.sin(a))
-        parts.append(
-            "/// DCT-IV rotation factors for N = %d: `exp(-i*pi*(k + 1/4)/%d)` as (re, im) pairs, k in 0..%d."
-            % (n, m, m // 2)
-        )
-        parts.append(emit(name, vals))
-
-    # Post-rotation factors exp(-i*pi*k/m) of the same DCT-IV.
-    for name, n in (("POST_LONG", 2048), ("POST_SHORT", 256)):
-        m = n // 2
-        vals = []
-        for k in range(m // 2):
-            a = math.pi * k / m
-            vals.append(math.cos(a))
-            vals.append(-math.sin(a))
-        parts.append(
-            "/// DCT-IV post-rotation factors for N = %d: `exp(-i*pi*k/%d)` as (re, im) pairs, k in 0..%d."
-            % (n, m, m // 2)
-        )
-        parts.append(emit(name, vals))
+        for kind, off in (("ROT", 0.25), ("POST", 0.0)):
+            re = [math.cos(math.pi * (k + off) / m) for k in range(m // 2)]
+            im = [-math.sin(math.pi * (k + off) / m) for k in range(m // 2)]
+            what = "exp(-i*pi*(k + 1/4)/%d)" % m if off else "exp(-i*pi*k/%d)" % m
+            parts.append("/// DCT-IV %s-rotation for N = %d, real part of `%s`." % (kind.lower(), n, what))
+            parts.append(emit("%s_%s_RE" % (kind, tag), re))
+            parts.append("/// Imaginary part of the same.")
+            parts.append(emit("%s_%s_IM" % (kind, tag), im))
 
     # FFT stage twiddles: the butterflies of a stage of half-size h use exp(-2*pi*i*j/(2h)) for
     # j in 0..h, stored contiguously at offset h - 1 (h = 1, 2, 4, ..., 256), real and imaginary

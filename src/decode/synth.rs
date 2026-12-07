@@ -44,6 +44,12 @@ impl Synth {
         let info = &ics.info;
         let prev = state.prev_shape;
         let cur = info.shape;
+        if info.seq == WindowSequence::OnlyLong {
+            let u = self.imdct.long_dct4(&ics.coef, OUTPUT_SCALE);
+            only_long(u, prev.long(), cur.long(), out, &mut state.overlap);
+            state.prev_shape = cur;
+            return;
+        }
         if info.seq == WindowSequence::EightShort {
             self.eight_short(ics, prev, cur);
         } else {
@@ -80,6 +86,32 @@ impl Synth {
                 *d += s * f;
             }
         }
+    }
+}
+
+/// Windowing and overlap-add of an `ONLY_LONG_SEQUENCE` frame, straight from the DCT-IV output
+/// `u` (the IMDCT samples are `y[n] = u[512 + n]`, `-u[1535 - n]`, `-u[511 - m]`, `-u[m - 512]` for
+/// the four quarters; see `mdct::expand`). `rise` is the previous frame's window half, `fall` the
+/// current one's (applied reversed).
+#[allow(clippy::indexing_slicing)] // fixed halves of fixed-size arrays.
+fn only_long(u: &[f32; 1024], rise: &[f32; 1024], fall: &[f32; 1024], out: &mut [f32; 1024], overlap: &mut [f32; 1024]) {
+    let (u_lo, u_hi) = u.split_at(512);
+    let (out_a, out_b) = out.split_at_mut(512);
+    let (ov_a, ov_b) = overlap.split_at_mut(512);
+    let (rise_a, rise_b) = rise.split_at(512);
+    let (fall_lo, fall_hi) = fall.split_at(512);
+    for (((o, &ov), &x), &w) in out_a.iter_mut().zip(ov_a.iter()).zip(u_hi).zip(rise_a) {
+        *o = ov + x * w;
+    }
+    for (((o, &ov), &x), &w) in out_b.iter_mut().zip(ov_b.iter()).zip(u_hi.iter().rev()).zip(rise_b) {
+        *o = ov - x * w;
+    }
+    // New overlap: y[1024 + m] * fall[1023 - m].
+    for ((d, &x), &w) in ov_a.iter_mut().zip(u_lo.iter().rev()).zip(fall_hi.iter().rev()) {
+        *d = -x * w;
+    }
+    for ((d, &x), &w) in ov_b.iter_mut().zip(u_lo).zip(fall_lo.iter().rev()) {
+        *d = -x * w;
     }
 }
 

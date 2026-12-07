@@ -6,7 +6,10 @@
 //! first rotation and each stage's twiddles stored contiguously (`TW_RE`, `TW_IM`), so every
 //! butterfly loop runs over contiguous slices and vectorises. Every buffer is a fixed-size array.
 
-use crate::tables::generated::{POST_LONG, POST_SHORT, ROT_LONG, ROT_SHORT, TW_IM, TW_RE};
+use crate::tables::generated::{
+    POST_LONG_IM, POST_LONG_RE, POST_SHORT_IM, POST_SHORT_RE, ROT_LONG_IM, ROT_LONG_RE, ROT_SHORT_IM, ROT_SHORT_RE,
+    TW_IM, TW_RE,
+};
 
 /// `log2` of the long FFT size (512).
 const LONG_BITS: u32 = 9;
@@ -28,28 +31,63 @@ const fn bit_reverse_table<const N: usize>(bits: u32) -> [u16; N] {
 static BITREV_512: [u16; 512] = bit_reverse_table::<512>(LONG_BITS);
 static BITREV_64: [u16; 64] = bit_reverse_table::<64>(SHORT_BITS);
 
-/// In-place radix-2 decimation-in-time FFT of `N` points on split arrays (input in bit-reversed
-/// order).
+/// Radix-2 decimation-in-time FFT of `N` points on split arrays. The input is `src_re`/`src_im`
+/// in natural order; the first three stages run as one radix-8 pass with constant twiddles that
+/// reads its inputs through the bit-reversal table, and the result is left in `re`/`im`.
 #[inline(always)]
-#[allow(clippy::indexing_slicing)] // chunks of 4 and the stage twiddle ranges `h-1..2h-1 <= 511` are in bounds.
-fn fft<const N: usize>(re: &mut [f32; N], im: &mut [f32; N]) {
-    // First two stages as one radix-4 pass: twiddles 1 and -i.
-    for (r, i) in re.chunks_exact_mut(4).zip(im.chunks_exact_mut(4)) {
-        let (s0r, s0i) = (r[0] + r[1], i[0] + i[1]);
-        let (s1r, s1i) = (r[0] - r[1], i[0] - i[1]);
-        let (s2r, s2i) = (r[2] + r[3], i[2] + i[3]);
-        let (s3r, s3i) = (r[2] - r[3], i[2] - i[3]);
-        r[0] = s0r + s2r;
-        i[0] = s0i + s2i;
-        r[2] = s0r - s2r;
-        i[2] = s0i - s2i;
-        // s3 * (-i) = (s3i, -s3r)
-        r[1] = s1r + s3i;
-        i[1] = s1i - s3r;
-        r[3] = s1r - s3i;
-        i[3] = s1i + s3r;
+#[allow(clippy::indexing_slicing)] // chunks of 8, `bitrev[..] & (N-1) < N`, and the stage twiddle ranges `h-1..2h-1 <= 511`.
+fn fft_body<const N: usize>(
+    src_re: &[f32],
+    src_im: &[f32],
+    bitrev: &[u16; N],
+    re: &mut [f32; N],
+    im: &mut [f32; N],
+) {
+    const H: f32 = core::f32::consts::FRAC_1_SQRT_2;
+    let (src_re, src_im) = (&src_re[..N], &src_im[..N]);
+    for ((r, i), idx) in re.chunks_exact_mut(8).zip(im.chunks_exact_mut(8)).zip(bitrev.chunks_exact(8)) {
+        let mut xr = [0.0f32; 8];
+        let mut xi = [0.0f32; 8];
+        for k in 0..8 {
+            let t = usize::from(idx[k]) & (N - 1);
+            xr[k] = src_re[t];
+            xi[k] = src_im[t];
+        }
+        let (r_in, i_in) = (&xr, &xi);
+        // Two radix-4 butterflies on (0..4) and (4..8): twiddles 1 and -i.
+        let mut ar = [0.0f32; 8];
+        let mut ai = [0.0f32; 8];
+        for q in 0..2 {
+            let o = 4 * q;
+            let r = r_in;
+            let i = i_in;
+            let (s0r, s0i) = (r[o] + r[o + 1], i[o] + i[o + 1]);
+            let (s1r, s1i) = (r[o] - r[o + 1], i[o] - i[o + 1]);
+            let (s2r, s2i) = (r[o + 2] + r[o + 3], i[o + 2] + i[o + 3]);
+            let (s3r, s3i) = (r[o + 2] - r[o + 3], i[o + 2] - i[o + 3]);
+            ar[o] = s0r + s2r;
+            ai[o] = s0i + s2i;
+            ar[o + 2] = s0r - s2r;
+            ai[o + 2] = s0i - s2i;
+            ar[o + 1] = s1r + s3i;
+            ai[o + 1] = s1i - s3r;
+            ar[o + 3] = s1r - s3i;
+            ai[o + 3] = s1i + s3r;
+        }
+        // Third stage: twiddles exp(-i*pi*j/4) for j = 0..4.
+        let (b4r, b4i) = (ar[4], ai[4]);
+        let (b5r, b5i) = ((ar[5] + ai[5]) * H, (ai[5] - ar[5]) * H);
+        let (b6r, b6i) = (ai[6], -ar[6]);
+        let (b7r, b7i) = ((ai[7] - ar[7]) * H, -(ar[7] + ai[7]) * H);
+        let b = [(b4r, b4i), (b5r, b5i), (b6r, b6i), (b7r, b7i)];
+        for (j, &(br, bi)) in b.iter().enumerate() {
+            r[j] = ar[j] + br;
+            i[j] = ai[j] + bi;
+            r[j + 4] = ar[j] - br;
+            i[j + 4] = ai[j] - bi;
+        }
     }
-    let mut half = 4;
+    let mut half = 8;
     while half < N {
         let twr = &TW_RE[half - 1..2 * half - 1];
         let twi = &TW_IM[half - 1..2 * half - 1];
@@ -70,6 +108,46 @@ fn fft<const N: usize>(re: &mut [f32; N], im: &mut [f32; N]) {
         }
         half *= 2;
     }
+}
+
+/// The DCT-IV compiled for AVX (no FMA, so the results are bit-identical to the baseline build).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+#[allow(unsafe_code)]
+unsafe fn dct4_avx<const M: usize, const H: usize>(
+    x: &[f32; M],
+    re: &mut [f32; H],
+    im: &mut [f32; H],
+    u: &mut [f32; M],
+    tables: &[&[f32]; 4],
+    bitrev: &[u16; H],
+    scale: f32,
+) {
+    dct4_body::<M, H>(x, re, im, u, tables, bitrev, scale);
+}
+
+/// Runs the DCT-IV with the widest vector unit available.
+#[inline(always)]
+fn dct4<const M: usize, const H: usize>(
+    x: &[f32; M],
+    re: &mut [f32; H],
+    im: &mut [f32; H],
+    u: &mut [f32; M],
+    tables: &[&[f32]; 4],
+    bitrev: &[u16; H],
+    scale: f32,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::cpu::has_avx() {
+        // SAFETY: `has_avx` checked with CPUID and XGETBV that the CPU and the OS support AVX, the
+        // only requirement of `dct4_avx`'s `target_feature`.
+        #[allow(unsafe_code)]
+        unsafe {
+            dct4_avx::<M, H>(x, re, im, u, tables, bitrev, scale)
+        };
+        return;
+    }
+    dct4_body::<M, H>(x, re, im, u, tables, bitrev, scale);
 }
 
 /// Inverse MDCT of 1024 coefficients to 2048 samples (and 128 to 256), including the standard's
@@ -95,6 +173,21 @@ impl Imdct {
         }
     }
 
+    /// The DCT-IV of `spec` (1024 values), scaled like [`long`](Self::long). The 2048 IMDCT
+    /// samples are this output rearranged: see [`expand`].
+    pub(crate) fn long_dct4(&mut self, spec: &[f32; 1024], scale: f32) -> &[f32; 1024] {
+        dct4::<1024, 512>(
+            spec,
+            &mut self.re_long,
+            &mut self.im_long,
+            &mut self.u_long,
+            &[&ROT_LONG_RE, &ROT_LONG_IM, &POST_LONG_RE, &POST_LONG_IM],
+            &BITREV_512,
+            scale / 1024.0,
+        );
+        &self.u_long
+    }
+
     /// IMDCT of `spec` (1024 values) into `out` (2048 values).
     pub(crate) fn long(&mut self, spec: &[f32; 1024], out: &mut [f32; 2048], scale: f32) {
         dct4::<1024, 512>(
@@ -102,8 +195,7 @@ impl Imdct {
             &mut self.re_long,
             &mut self.im_long,
             &mut self.u_long,
-            &ROT_LONG,
-            &POST_LONG,
+            &[&ROT_LONG_RE, &ROT_LONG_IM, &POST_LONG_RE, &POST_LONG_IM],
             &BITREV_512,
             scale / 1024.0,
         );
@@ -117,8 +209,7 @@ impl Imdct {
             &mut self.re_short,
             &mut self.im_short,
             &mut self.u_short,
-            &ROT_SHORT,
-            &POST_SHORT,
+            &[&ROT_SHORT_RE, &ROT_SHORT_IM, &POST_SHORT_RE, &POST_SHORT_IM],
             &BITREV_64,
             scale / 128.0,
         );
@@ -128,34 +219,41 @@ impl Imdct {
 
 /// DCT-IV of size `M` (`H = M/2` complex points): `u[n] = scale * sum_k x[k] cos(pi/M (n+1/2)(k+1/2))`.
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
-#[allow(clippy::indexing_slicing)] // n, k < H: 2n < M, M-1-2n < M, 2n+1 < 2H = rot.len() = post.len(), bitrev[n] < H.
-fn dct4<const M: usize, const H: usize>(
+#[allow(clippy::indexing_slicing)] // n, k < H: 2n < M, M-1-2n < M, every table holds H values, bitrev[n] & (H-1) < H.
+fn dct4_body<const M: usize, const H: usize>(
     x: &[f32; M],
     re: &mut [f32; H],
     im: &mut [f32; H],
     u: &mut [f32; M],
-    rot: &[f32],
-    post: &[f32],
+    tables: &[&[f32]; 4],
     bitrev: &[u16; H],
     scale: f32,
 ) {
-    let rot = &rot[..2 * H];
-    let post = &post[..2 * H];
-    for n in 0..H {
-        let a = x[2 * n];
-        let b = x[M - 1 - 2 * n];
-        let (c, s) = (rot[2 * n] * scale, rot[2 * n + 1] * scale);
-        let t = usize::from(bitrev[n]) & (H - 1);
-        re[t] = a * c - b * s;
-        im[t] = a * s + b * c;
+    let (rot_re, rot_im) = (&tables[0][..H], &tables[1][..H]);
+    let (post_re, post_im) = (&tables[2][..H], &tables[3][..H]);
+    // Pre-rotation in natural order (contiguous, vectorisable) into `u` as scratch: `u[..H]`
+    // real parts, `u[H..]` imaginary parts. The FFT's first pass reads them in bit-reversed order.
+    {
+        let (tr, ti) = u.split_at_mut(H);
+        for n in 0..H {
+            let a = x[2 * n];
+            let b = x[M - 1 - 2 * n];
+            let (c, s) = (rot_re[n] * scale, rot_im[n] * scale);
+            tr[n] = a * c - b * s;
+            ti[n] = a * s + b * c;
+        }
+        fft_body::<H>(tr, ti, bitrev, re, im);
     }
-    fft::<H>(re, im);
+    // Post-rotation, then the interleaved store `u[2k] = even`, `u[M-1-2k] = odd`.
     for k in 0..H {
-        let (c, s) = (post[2 * k], post[2 * k + 1]);
+        let (c, s) = (post_re[k], post_im[k]);
         let (vr, vi) = (re[k], im[k]);
-        u[2 * k] = vr * c - vi * s;
-        u[M - 1 - 2 * k] = -(vr * s + vi * c);
+        re[k] = vr * c - vi * s;
+        im[k] = -(vr * s + vi * c);
+    }
+    for k in 0..H {
+        u[2 * k] = re[k];
+        u[M - 1 - 2 * k] = im[k];
     }
 }
 

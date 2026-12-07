@@ -356,8 +356,9 @@ impl Ics {
     /// 2^((sf - 100) / 4)` in spectral bands, zero elsewhere (noise and intensity bands are filled
     /// later). Pulses (long windows only) are added to the quantised values of the band they fall in.
     fn read_spectral(&mut self, br: &mut BitReader<'_>, pulse: Option<&Pulse>) -> Result<(), DecodeError> {
-        self.coef = [0.0; 1024];
         let info = self.info;
+        // Every coefficient is written below: decoded bands here, other bands as zeros, and the
+        // range above `max_sfb` in each window after the loop.
         // Widest band: 96 coefficients (the last long band at 44.1 and 48 kHz).
         let mut q = [0i32; 128];
         let mut window = 0usize;
@@ -366,11 +367,16 @@ impl Ics {
             let row = g * GROUP_STRIDE;
             for sfb in 0..info.max_sfb {
                 let cb = self.band_type.get(row + sfb).copied().unwrap_or(ZERO_HCB);
+                let (start, end) = info.band(sfb);
                 if cb == ZERO_HCB || cb > ESC_HCB {
+                    for w in window..window + glen {
+                        if let Some(dst) = self.coef.get_mut(w * 128 + start..w * 128 + end) {
+                            dst.fill(0.0);
+                        }
+                    }
                     continue;
                 }
                 let gain = pow2_quarter(self.sf.get(row + sfb).copied().unwrap_or(100) - 100);
-                let (start, end) = info.band(sfb);
                 let Some(q) = q.get_mut(..end - start) else { continue };
                 for w in window..window + glen {
                     decode_band(br, cb, q)?;
@@ -391,6 +397,16 @@ impl Ics {
                 }
             }
             window += glen;
+        }
+        let top = info.edge(info.max_sfb);
+        if info.is_short() {
+            for w in self.coef.chunks_exact_mut(128) {
+                if let Some(dst) = w.get_mut(top..) {
+                    dst.fill(0.0);
+                }
+            }
+        } else if let Some(dst) = self.coef.get_mut(top..) {
+            dst.fill(0.0);
         }
         if br.overrun() {
             return Err(DecodeError::Truncated);
@@ -428,47 +444,89 @@ fn dequantise_band(src: &[i32], dst: &mut [f32], gain: f32) {
     }
 }
 
+/// Values of a 4-tuple codebook index (books 1 to 4): `idx = 27w + 9x + 3y + z`, minus `bias`.
+// Evaluated at compile time only: an out-of-range index is a build error.
+#[allow(clippy::indexing_slicing)]
+const fn unpack4(bias: i8) -> [[i8; 4]; 81] {
+    let mut t = [[0i8; 4]; 81];
+    let mut i = 0;
+    while i < 81 {
+        let v = i as i8;
+        t[i] = [v / 27 - bias, (v / 9) % 3 - bias, (v / 3) % 3 - bias, v % 3 - bias];
+        i += 1;
+    }
+    t
+}
+
+/// Values of a 2-tuple codebook index (books 5 to 11): `idx = m y + z`, minus `bias`.
+// Evaluated at compile time only.
+#[allow(clippy::indexing_slicing)]
+const fn unpack2<const N: usize>(m: i8, bias: i8) -> [[i8; 2]; N] {
+    let mut t = [[0i8; 2]; N];
+    let mut i = 0;
+    while i < N {
+        let v = i as i16;
+        t[i] = [(v / m as i16) as i8 - bias, (v % m as i16) as i8 - bias];
+        i += 1;
+    }
+    t
+}
+
+static UNPACK_SIGNED4: [[i8; 4]; 81] = unpack4(1);
+static UNPACK_UNSIGNED4: [[i8; 4]; 81] = unpack4(0);
+static UNPACK_SIGNED9: [[i8; 2]; 81] = unpack2::<81>(9, 4);
+static UNPACK_8: [[i8; 2]; 64] = unpack2::<64>(8, 0);
+static UNPACK_13: [[i8; 2]; 169] = unpack2::<169>(13, 0);
+static UNPACK_17: [[i8; 2]; 289] = unpack2::<289>(17, 0);
+
 /// Decodes the quantised values of one band of one window with spectral codebook `cb` (1..=11).
-/// `dst.len()` is a multiple of 4 (every band width is), so the 4- and 2-tuples tile it.
+/// `dst.len()` is a multiple of 4 (every band width is), so the 4- and 2-tuples tile it. Each
+/// codebook's index is below its unpack table's length by construction (the decoded index is a
+/// position in that codebook, whose length is the table's).
 #[inline]
 fn decode_band(br: &mut BitReader<'_>, cb: u8, dst: &mut [i32]) -> Result<(), DecodeError> {
     let Some(book) = SPECTRAL.get(usize::from(cb) - 1) else {
         return Ok(());
     };
+    let pair = |t: &mut [i32], v: [i8; 2]| {
+        if let [a, b] = t {
+            *a = i32::from(v[0]);
+            *b = i32::from(v[1]);
+        }
+    };
     match cb {
         1 | 2 => {
             for t in dst.chunks_exact_mut(4) {
-                let i = book.decode(br) as i32;
-                t.copy_from_slice(&[i / 27 - 1, (i / 9) % 3 - 1, (i / 3) % 3 - 1, i % 3 - 1]);
+                let v = UNPACK_SIGNED4.get(book.decode(br) as usize).copied().unwrap_or_default();
+                for (d, x) in t.iter_mut().zip(v) {
+                    *d = i32::from(x);
+                }
             }
         },
         3 | 4 => {
             for t in dst.chunks_exact_mut(4) {
-                let i = book.decode(br) as i32;
-                t.copy_from_slice(&[i / 27, (i / 9) % 3, (i / 3) % 3, i % 3]);
-                for v in t.iter_mut() {
-                    if *v != 0 && br.bit() {
-                        *v = -*v;
-                    }
+                let v = UNPACK_UNSIGNED4.get(book.decode(br) as usize).copied().unwrap_or_default();
+                for (d, x) in t.iter_mut().zip(v) {
+                    let x = i32::from(x);
+                    *d = if x != 0 && br.bit() { -x } else { x };
                 }
             }
         },
         5 | 6 => {
             for t in dst.chunks_exact_mut(2) {
-                let i = book.decode(br) as i32;
-                t.copy_from_slice(&[i / 9 - 4, i % 9 - 4]);
+                pair(t, UNPACK_SIGNED9.get(book.decode(br) as usize).copied().unwrap_or_default());
             }
         },
         _ => {
-            let modulo = match cb {
-                7 | 8 => 8,
-                9 | 10 => 13,
-                _ => 17,
+            let table: &[[i8; 2]] = match cb {
+                7 | 8 => &UNPACK_8,
+                9 | 10 => &UNPACK_13,
+                _ => &UNPACK_17,
             };
             for t in dst.chunks_exact_mut(2) {
-                let i = book.decode(br) as i32;
-                let mut y = i / modulo;
-                let mut z = i % modulo;
+                let v = table.get(book.decode(br) as usize).copied().unwrap_or_default();
+                let mut y = i32::from(v[0]);
+                let mut z = i32::from(v[1]);
                 if y != 0 && br.bit() {
                     y = -y;
                 }
@@ -483,7 +541,10 @@ fn decode_band(br: &mut BitReader<'_>, cb: u8, dst: &mut [i32]) -> Result<(), De
                         z = z.signum() * read_escape(br)?;
                     }
                 }
-                t.copy_from_slice(&[y, z]);
+                if let [a, b] = t {
+                    *a = y;
+                    *b = z;
+                }
             }
         },
     }

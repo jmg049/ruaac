@@ -72,6 +72,7 @@ extern crate alloc;
 
 mod bits;
 mod config;
+mod cpu;
 mod decode;
 mod error;
 mod huffman;
