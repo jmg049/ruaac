@@ -124,3 +124,32 @@ impl From<Unsupported> for DecodeError {
         DecodeError::Unsupported(u)
     }
 }
+
+/// An error from building or running an [`AacEncoder`](crate::AacEncoder).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EncodeError {
+    /// The sampling frequency is not one of the thirteen AAC rates.
+    InvalidSampleRate,
+    /// The channel count is not 1 to 6 or 8.
+    InvalidChannels,
+    /// The bit rate is below 200 bits per channel per frame or above the decoder buffer limit
+    /// (6144 bits per channel per frame), or the quality is outside 1 to 10.
+    InvalidBitrate,
+    /// The input is not a whole number of samples per channel, holds more than 1024 per channel,
+    /// or follows a short final frame.
+    InvalidInput,
+}
+
+impl fmt::Display for EncodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            EncodeError::InvalidSampleRate => "sampling frequency must be one of the AAC rates (8 to 96 kHz)",
+            EncodeError::InvalidChannels => "channel count must be 1 to 6 or 8",
+            EncodeError::InvalidBitrate => "bit rate or quality out of range",
+            EncodeError::InvalidInput => "input must be 1 to 1024 samples per channel, planar",
+        })
+    }
+}
+
+impl core::error::Error for EncodeError {}

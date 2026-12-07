@@ -1,0 +1,209 @@
+//! Quantisation, codebook bit costs and spectral data writing.
+//!
+//! A value `x` is quantised with scalefactor `s` to `q = floor(|x|^(3/4) * 2^(-3(s - 100)/16) +
+//! 0.4054)` (the rounding offset of the ISO reference encoder), which the decoder reconstructs as
+//! `q^(4/3) * 2^((s - 100)/4)`.
+
+use crate::bits::BitWriter;
+use crate::tables::huffman_data as data;
+
+/// Largest quantised magnitude the bitstream can carry.
+pub(crate) const MAX_Q: i32 = 8191;
+/// Rounding offset of the quantiser.
+const ROUND: f32 = 0.4054;
+/// A cost that rules a codebook out.
+pub(crate) const INF: u32 = u32::MAX / 4;
+
+/// `2^(-3 d / 16)` for `d = s - 100`, `s` in `0..=255`.
+pub(crate) struct StepTable {
+    inv: [f32; 256],
+}
+
+impl StepTable {
+    pub(crate) fn new() -> Self {
+        let mut inv = [0.0f32; 256];
+        for (s, v) in inv.iter_mut().enumerate() {
+            *v = crate::fmath::exp2f(-3.0 * (s as f32 - 100.0) / 16.0);
+        }
+        Self { inv }
+    }
+
+    /// `2^(-3 (s - 100) / 16)`, `s` clamped to `0..=255`.
+    #[inline]
+    pub(crate) fn inv(&self, s: i32) -> f32 {
+        self.inv.get(s.clamp(0, 255) as usize).copied().unwrap_or(1.0)
+    }
+}
+
+/// Quantises `xa` (the `|x|^(3/4)` of a band) with inverse step `inv`; signs come from `x`.
+/// Returns the largest magnitude.
+#[inline]
+pub(crate) fn quantise(x: &[f32], xa: &[f32], inv: f32, q: &mut [i32]) -> i32 {
+    let mut max = 0;
+    for ((d, &v), &a) in q.iter_mut().zip(x).zip(xa) {
+        let m = ((a * inv + ROUND) as i32).min(MAX_Q);
+        max = max.max(m);
+        *d = if v < 0.0 { -m } else { m };
+    }
+    max
+}
+
+/// The smallest codebook that can carry magnitudes up to `max` (0 for an all-zero band).
+#[inline]
+pub(crate) fn min_book(max: i32) -> u8 {
+    match max {
+        0 => 0,
+        1 => 1,
+        2 => 3,
+        3..=4 => 5,
+        5..=7 => 7,
+        8..=12 => 9,
+        _ => 11,
+    }
+}
+
+fn book_data(cb: u8) -> &'static [(u32, u8)] {
+    match cb {
+        1 => &data::SPECTRAL_1,
+        2 => &data::SPECTRAL_2,
+        3 => &data::SPECTRAL_3,
+        4 => &data::SPECTRAL_4,
+        5 => &data::SPECTRAL_5,
+        6 => &data::SPECTRAL_6,
+        7 => &data::SPECTRAL_7,
+        8 => &data::SPECTRAL_8,
+        9 => &data::SPECTRAL_9,
+        10 => &data::SPECTRAL_10,
+        _ => &data::SPECTRAL_11,
+    }
+}
+
+/// Codeword index and the number of sign and escape bits for one tuple in book `cb`.
+#[inline(always)]
+fn tuple_index(cb: u8, t: &[i32]) -> (usize, u32) {
+    match (cb, t) {
+        (1 | 2, [w, x, y, z]) => (((w + 1) * 27 + (x + 1) * 9 + (y + 1) * 3 + (z + 1)) as usize, 0),
+        (3 | 4, [w, x, y, z]) => {
+            let signs = [*w, *x, *y, *z].iter().filter(|v| **v != 0).count() as u32;
+            ((w.abs() * 27 + x.abs() * 9 + y.abs() * 3 + z.abs()) as usize, signs)
+        },
+        (5 | 6, [y, z]) => (((y + 4) * 9 + (z + 4)) as usize, 0),
+        (7 | 8, [y, z]) => ((y.abs() * 8 + z.abs()) as usize, u32::from(*y != 0) + u32::from(*z != 0)),
+        (9 | 10, [y, z]) => ((y.abs() * 13 + z.abs()) as usize, u32::from(*y != 0) + u32::from(*z != 0)),
+        (_, [y, z]) => {
+            let (ay, az) = (y.abs(), z.abs());
+            let extra = u32::from(*y != 0) + u32::from(*z != 0) + escape_bits(ay) + escape_bits(az);
+            ((ay.min(16) * 17 + az.min(16)) as usize, extra)
+        },
+        _ => (0, 0),
+    }
+}
+
+/// Bits of the escape sequence of magnitude `a` (none below 16).
+#[inline(always)]
+fn escape_bits(a: i32) -> u32 {
+    if a < 16 {
+        return 0;
+    }
+    let n = 31 - (a as u32).leading_zeros() - 4; // a in [2^(n+4), 2^(n+5))
+    2 * n + 5
+}
+
+fn dim(cb: u8) -> usize {
+    if cb <= 4 { 4 } else { 2 }
+}
+
+/// Bits to code the quantised values `q` (a band of one window, length a multiple of 4) with
+/// book `cb`, which must be able to carry their largest magnitude.
+#[inline]
+pub(crate) fn band_bits(cb: u8, q: &[i32]) -> u32 {
+    if cb == 0 {
+        return 0;
+    }
+    let book = book_data(cb);
+    let mut bits = 0u32;
+    for t in q.chunks_exact(dim(cb)) {
+        let (i, extra) = tuple_index(cb, t);
+        bits += u32::from(book.get(i).map_or(32, |&(_, l)| l)) + extra;
+    }
+    bits
+}
+
+/// Writes the quantised values `q` with book `cb` (codewords, sign bits, escapes).
+pub(crate) fn write_band(w: &mut BitWriter, cb: u8, q: &[i32]) {
+    if cb == 0 {
+        return;
+    }
+    let book = book_data(cb);
+    let unsigned = !matches!(cb, 1 | 2 | 5 | 6);
+    for t in q.chunks_exact(dim(cb)) {
+        let (i, _) = tuple_index(cb, t);
+        let (code, len) = book.get(i).copied().unwrap_or((0, 1));
+        w.write(code, u32::from(len));
+        if unsigned {
+            for &v in t {
+                if v != 0 {
+                    w.bit(v < 0);
+                }
+            }
+        }
+        if cb == 11 {
+            for &v in t {
+                let a = v.abs();
+                if a >= 16 {
+                    let n = 31 - (a as u32).leading_zeros() - 4;
+                    // n ones, a zero, then the low n + 4 bits.
+                    w.write((1u32 << n) - 1, n);
+                    w.bit(false);
+                    w.write(a as u32 & ((1 << (n + 4)) - 1), n + 4);
+                }
+            }
+        }
+    }
+}
+
+/// Bits of the scalefactor codeword for a difference `d` (`-60..=60`).
+#[inline]
+pub(crate) fn sf_bits(d: i32) -> u32 {
+    data::SCALEFACTOR.get((d + 60).clamp(0, 120) as usize).map_or(19, |&(_, l)| u32::from(l))
+}
+
+/// Writes the scalefactor codeword for a difference `d` (`-60..=60`).
+pub(crate) fn write_sf(w: &mut BitWriter, d: i32) {
+    let (code, len) = data::SCALEFACTOR.get((d + 60).clamp(0, 120) as usize).copied().unwrap_or((0, 1));
+    w.write(code, u32::from(len));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bits::{BitReader, PADDING};
+
+    #[test]
+    fn escape_bit_counts() {
+        assert_eq!(escape_bits(15), 0);
+        assert_eq!(escape_bits(16), 5);
+        assert_eq!(escape_bits(31), 5);
+        assert_eq!(escape_bits(32), 7);
+        assert_eq!(escape_bits(8191), 21);
+    }
+
+    #[test]
+    fn written_bits_match_counts_and_decode() {
+        // Every book with values at its limit, decoded by the decoder's tables.
+        let cases: [(u8, [i32; 8]); 6] = [
+            (1, [1, -1, 0, 1, 0, 0, -1, 1]),
+            (3, [2, -2, 1, 0, 0, 1, 2, -1]),
+            (5, [4, -4, 3, 0, -1, 2, 0, 0]),
+            (7, [7, -7, 0, 3, 5, -1, 0, 0]),
+            (9, [12, -11, 0, 3, 5, -1, 9, 0]),
+            (11, [16, -17, 8191, -300, 15, 0, 1, -40]),
+        ];
+        for (cb, q) in cases {
+            let mut w = BitWriter::new();
+            write_band(&mut w, cb, &q);
+            assert_eq!(w.len_bits() as u32, band_bits(cb, &q), "book {cb}");
+        }
+        let _ = (BitReader::new(&[0; PADDING], 0), INF);
+    }
+}

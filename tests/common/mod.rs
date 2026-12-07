@@ -434,3 +434,72 @@ pub fn read_wav(path: &Path) -> (usize, Vec<f32>) {
     }
     panic!("no data chunk");
 }
+
+/// Encodes planar input (channel `c` at `pcm[c * frames..]`) with ruaac. Returns the config and
+/// the access units.
+pub fn ruaac_encode(pcm: &[f32], channels: usize, frames: usize, options: &ruaac::EncoderOptions) -> (AudioSpecificConfig, Vec<Vec<u8>>, u64) {
+    let mut enc = ruaac::AacEncoder::new(options).unwrap();
+    let mut aus = Vec::new();
+    let mut au = Vec::new();
+    let mut frame = vec![0.0f32; channels * 1024];
+    let mut pos = 0;
+    while pos < frames {
+        let n = (frames - pos).min(1024);
+        frame.resize(channels * n, 0.0);
+        for c in 0..channels {
+            frame[c * n..(c + 1) * n].copy_from_slice(&pcm[c * frames + pos..c * frames + pos + n]);
+        }
+        if enc.encode(&frame, &mut au).unwrap() {
+            aus.push(au.clone());
+        }
+        pos += n;
+    }
+    while enc.finish(&mut au).unwrap() {
+        aus.push(au.clone());
+    }
+    (enc.config().clone(), aus, enc.padding())
+}
+
+/// Wraps access units in ADTS frames (no CRC).
+pub fn adts_wrap(config: &AudioSpecificConfig, aus: &[Vec<u8>]) -> Vec<u8> {
+    let sfi = config.sampling_frequency_index().unwrap() as u32;
+    let ch = config.channel_configuration() as u32;
+    let mut out = Vec::new();
+    for au in aus {
+        let len = (au.len() + 7) as u32;
+        let h: u64 = (0xFFF << 44) | (1 << 40) // sync, MPEG-4, layer 0, protection absent
+            | (1 << 38) // profile LC (object type 2 - 1)
+            | ((sfi as u64) << 34)
+            | ((ch as u64) << 30)
+            | ((len as u64) << 13)
+            | (0x7FF << 2);
+        out.extend_from_slice(&h.to_be_bytes()[1..8]);
+        out.extend_from_slice(au);
+    }
+    out
+}
+
+/// Deinterleaves `channels`-channel interleaved samples into planar.
+pub fn planar(interleaved: &[f32], channels: usize) -> Vec<f32> {
+    let frames = interleaved.len() / channels;
+    let mut out = vec![0.0; interleaved.len()];
+    for n in 0..frames {
+        for c in 0..channels {
+            out[c * frames + n] = interleaved[n * channels + c];
+        }
+    }
+    out
+}
+
+/// Decodes a WAV or other file to interleaved f32 at its own rate with ffmpeg (for test input).
+pub fn ffmpeg_read(path: &Path, extra: &[&str]) -> Vec<f32> {
+    let out = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-i"])
+        .arg(path)
+        .args(extra)
+        .args(["-f", "f32le", "-c:a", "pcm_f32le", "-"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    out.stdout.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
+}

@@ -6,17 +6,26 @@ rust-version = "1.85"
 authors = ["Jack Geraghty <jgeraghty049@gmail.com>"]
 license = "MIT"
 readme = "README.md"
-description = "A pure-Rust AAC-LC decoder for raw access units (ISO/IEC 14496-3). No FFI, no_std + alloc."
+description = "A pure-Rust AAC-LC decoder and encoder for raw access units (ISO/IEC 14496-3). No FFI; the decoder is no_std + alloc."
 repository = "https://github.com/jmg049/ruaac"
 documentation = "https://docs.rs/ruaac"
-keywords = ["aac", "audio", "codec", "decoder", "mpeg4"]
+keywords = ["aac", "audio", "codec", "decoder", "encoder"]
 categories = ["multimedia::audio", "multimedia::encoding", "no-std"]
 exclude = ["/tests/*", "/benches/*", "/tools/*", "/fuzz/*", "/target/*"]
 
 [lib]
 name = "ruaac"
 
+[features]
+default = ["std"]
+# The encoder's float math (square roots, logarithms, powers) through the std `f32`/`f64` methods.
+# The decoder needs neither `std` nor `libm`: it is `no_std` + `alloc` with no features at all.
+std = []
+# The encoder without `std`: the same float math from the `libm` crate.
+libm = ["dep:libm"]
+
 [dependencies]
+libm = { version = "0.2", optional = true }
 
 [dev-dependencies]
 criterion = { version = "0.5", default-features = false }

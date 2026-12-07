@@ -66,7 +66,7 @@
 //! then run over ranges proven by those checks. Malformed input returns an error and never panics.
 //! The few `unsafe` blocks are listed in `docs/unsafe.md`.
 
-#![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(any(test, feature = "std")), no_std)]
 
 extern crate alloc;
 
@@ -74,7 +74,11 @@ mod bits;
 mod config;
 mod cpu;
 mod decode;
+#[cfg(any(feature = "std", feature = "libm"))]
+mod encode;
 mod error;
+#[cfg(any(feature = "std", feature = "libm"))]
+mod fmath;
 mod huffman;
 mod mdct;
 mod tables;
@@ -82,4 +86,6 @@ mod window;
 
 pub use config::{AudioSpecificConfig, ChannelPosition, FRAME_LENGTH, MAX_CHANNELS, ProgramConfig, SbrSignal};
 pub use decode::{AacDecoder, FrameInfo, SEEK_PREROLL_FRAMES, SbrStatus};
-pub use error::{ConfigError, DecodeError, Unsupported};
+#[cfg(any(feature = "std", feature = "libm"))]
+pub use encode::{AacEncoder, ENCODER_DELAY, EncoderOptions, RateControl};
+pub use error::{ConfigError, DecodeError, EncodeError, Unsupported};
