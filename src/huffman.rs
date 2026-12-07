@@ -74,6 +74,12 @@ enum Kind {
 
 /// Bit offset of the packed values in a spectral leaf.
 pub(crate) const VALUES_SHIFT: u32 = 10;
+/// Bit offsets of the codeword index (7 bits) and of the nonzero mask (4 bits) in a 4-tuple leaf.
+pub(crate) const QUAD_INDEX_SHIFT: u32 = 18;
+pub(crate) const QUAD_NZ_SHIFT: u32 = 25;
+/// Bit offsets of the codeword index (9 bits) and of the nonzero mask (2 bits) in a pair leaf.
+pub(crate) const PAIR_INDEX_SHIFT: u32 = 20;
+pub(crate) const PAIR_NZ_SHIFT: u32 = 29;
 
 /// The leaf for codeword `index` of length `len`.
 ///
@@ -83,7 +89,10 @@ pub(crate) const VALUES_SHIFT: u32 = 10;
 /// - bits 5..10: code length;
 /// - from bit [`VALUES_SHIFT`]: the values as unsigned digits, first value lowest: 2 bits each for
 ///   4-tuples (`digit - 1` for books 1 and 2), 4 bits for books 5 and 6 (`digit - 4`), 5 bits for
-///   books 7 to 11.
+///   books 7 to 11;
+/// - the codeword index, from [`QUAD_INDEX_SHIFT`] or [`PAIR_INDEX_SHIFT`];
+/// - a mask of the nonzero digits (bit `k` for value `k`), from [`QUAD_NZ_SHIFT`] or
+///   [`PAIR_NZ_SHIFT`]. Bit 31 stays clear: it marks links.
 // Evaluated at compile time only (from `build`): an out-of-range index is a build error.
 #[allow(clippy::indexing_slicing)]
 const fn leaf(kind: Kind, index: u32, len: u32) -> u32 {
@@ -93,10 +102,12 @@ const fn leaf(kind: Kind, index: u32, len: u32) -> u32 {
             let d = [index / 27, (index / 9) % 3, (index / 3) % 3, index % 3];
             let mut signs = 0;
             let mut values = 0;
+            let mut nz = 0;
             let mut k = 0;
             while k < 4 {
                 if d[k] != 0 {
                     signs += 1;
+                    nz |= 1 << k;
                 }
                 values |= d[k] << (2 * k);
                 k += 1;
@@ -106,13 +117,17 @@ const fn leaf(kind: Kind, index: u32, len: u32) -> u32 {
             } else {
                 len
             };
-            total | (len << 5) | (values << VALUES_SHIFT)
+            total | (len << 5) | (values << VALUES_SHIFT) | (index << QUAD_INDEX_SHIFT) | (nz << QUAD_NZ_SHIFT)
         },
-        Kind::PairSigned => len | (len << 5) | (((index / 9) | ((index % 9) << 4)) << VALUES_SHIFT),
+        Kind::PairSigned => {
+            let values = (index / 9) | ((index % 9) << 4);
+            len | (len << 5) | (values << VALUES_SHIFT) | (index << PAIR_INDEX_SHIFT)
+        },
         Kind::PairUnsigned(m) => {
             let (y, z) = (index / m, index % m);
             let total = len + (y != 0) as u32 + (z != 0) as u32;
-            total | (len << 5) | ((y | (z << 5)) << VALUES_SHIFT)
+            let nz = (y != 0) as u32 | (((z != 0) as u32) << 1);
+            total | (len << 5) | ((y | (z << 5)) << VALUES_SHIFT) | (index << PAIR_INDEX_SHIFT) | (nz << PAIR_NZ_SHIFT)
         },
     }
 }
@@ -322,6 +337,16 @@ mod tests {
                     Kind::Index => u32::MAX,
                 };
                 assert_eq!(rebuilt, index as u32);
+                let (field, nz_field) = match kind {
+                    Kind::QuadSigned | Kind::QuadUnsigned => ((e >> QUAD_INDEX_SHIFT) & 127, (e >> QUAD_NZ_SHIFT) & 15),
+                    _ => ((e >> PAIR_INDEX_SHIFT) & 511, (e >> PAIR_NZ_SHIFT) & 3),
+                };
+                assert_eq!(field, index as u32);
+                assert_eq!(e >> 31, 0);
+                if signs {
+                    let want: u32 = values.iter().enumerate().map(|(k, &x)| u32::from(x != 0) << k).sum();
+                    assert_eq!(nz_field, want);
+                }
                 let nz = values.iter().filter(|&&x| x != 0).count() as u32;
                 assert_eq!(e & 31, len as u32 + if signs { nz } else { 0 });
             }

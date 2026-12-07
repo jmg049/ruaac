@@ -7,6 +7,7 @@
 //! fed from the FIL elements' extension payloads that [`AacDecoder::decode`] already locates.
 
 mod ics;
+mod spectral;
 mod synth;
 pub(crate) mod tools;
 
