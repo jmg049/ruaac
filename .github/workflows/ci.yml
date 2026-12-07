@@ -30,6 +30,10 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets -- -D warnings
+      - name: clippy (decoder only, no features)
+        run: cargo clippy --lib --no-default-features -- -D warnings
+      - name: clippy (encoder on libm)
+        run: cargo clippy --lib --no-default-features --features libm -- -D warnings
 
   test:
     name: test
@@ -71,7 +75,8 @@ jobs:
       - name: Check the declared version matches
         run: grep -q "^rust-version = \"${MSRV_TOOLCHAIN%.0}\"" Cargo.toml
       - run: cargo check --lib
-      - run: cargo check --lib --target thumbv7em-none-eabihf
+      - run: cargo check --lib --no-default-features --target thumbv7em-none-eabihf
+      - run: cargo check --lib --no-default-features --features libm --target thumbv7em-none-eabihf
 
   no-std:
     name: no_std build
@@ -82,8 +87,10 @@ jobs:
         with:
           targets: thumbv7em-none-eabihf
       - uses: Swatinem/rust-cache@v2
-      # A bare-metal target with no std proves the crate is no_std + alloc clean.
-      - run: cargo build --lib --target thumbv7em-none-eabihf
+      # A bare-metal target with no std proves the crate is no_std + alloc clean: the decoder
+      # with no features, the encoder with `libm`.
+      - run: cargo build --lib --no-default-features --target thumbv7em-none-eabihf
+      - run: cargo build --lib --no-default-features --features libm --target thumbv7em-none-eabihf
 
   miri:
     name: miri (unsafe kernels)

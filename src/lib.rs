@@ -1,8 +1,8 @@
-//! A pure-Rust AAC-LC decoder for raw access units (ISO/IEC 14496-3).
+//! A pure-Rust AAC-LC decoder and encoder for raw access units (ISO/IEC 14496-3).
 //!
 //! `ruaac` decodes the access units an MP4 sample or an ADTS frame carries into floating-point
-//! PCM. It knows nothing about containers: the caller extracts access units and the
-//! `AudioSpecificConfig` (or the ADTS header fields) and hands them over.
+//! PCM, and encodes PCM into such access units. It knows nothing about containers: the caller
+//! extracts or stores access units and the `AudioSpecificConfig` (or the ADTS header fields).
 //!
 //! ```
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -20,6 +20,45 @@
 //! assert!(left.iter().chain(right).all(|&s| s == 0.0));
 //! # Ok(()) }
 //! ```
+//!
+//! # Encoding
+//!
+//! [`AacEncoder`] takes planar `f32` frames of 1024 samples per channel and returns one access unit
+//! per frame, with [`AacEncoder::config`] for the container. A decode of its output starts with
+//! [`ENCODER_DELAY`] priming samples and ends with [`AacEncoder::padding`] padding samples; with
+//! both recorded, a write then read returns exactly the samples written.
+//!
+//! ```
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! use ruaac::{AacDecoder, AacEncoder, EncoderOptions};
+//!
+//! let mut encoder = AacEncoder::new(&EncoderOptions::new(44_100, 1).bitrate(96_000))?;
+//! let tone: Vec<f32> = (0..4096).map(|n| 0.5 * (n as f32 * 0.05).sin()).collect();
+//! let mut units = Vec::new();
+//! let mut au = Vec::new();
+//! for frame in tone.chunks(1024) {
+//!     if encoder.encode(frame, &mut au)? {
+//!         units.push(au.clone());
+//!     }
+//! }
+//! while encoder.finish(&mut au)? {
+//!     units.push(au.clone());
+//! }
+//! let mut decoder = AacDecoder::new(encoder.config())?;
+//! let mut pcm = vec![0.0f32; 1024];
+//! let mut decoded = Vec::new();
+//! for au in &units {
+//!     decoder.decode(au, &mut pcm)?;
+//!     decoded.extend_from_slice(&pcm);
+//! }
+//! let start = ruaac::ENCODER_DELAY;
+//! let decoded = &decoded[start..start + tone.len()];
+//! assert_eq!(decoded.len() as u64 + start as u64 + encoder.padding(), units.len() as u64 * 1024);
+//! # Ok(()) }
+//! ```
+//!
+//! The encoder needs the default `std` feature, or `libm` without `std`; the decoder needs
+//! neither.
 //!
 //! # What is decoded
 //!

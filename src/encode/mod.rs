@@ -717,9 +717,7 @@ impl AacEncoder {
                     s.clamp(0.0, 255.0) as i32
                 };
                 let min_sf = if xa_max > 0.0 {
-                    (100.0 + crate::fmath::log2f(xa_max / 8190.0) / 0.1875)
-                        .ceil()
-                        .clamp(0.0, 255.0) as i32
+                    crate::fmath::ceilf(100.0 + crate::fmath::log2f(xa_max / 8190.0) / 0.1875).clamp(0.0, 255.0) as i32
                 } else {
                     0
                 };

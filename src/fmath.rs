@@ -13,6 +13,9 @@ mod imp {
     pub(crate) fn exp2f(x: f32) -> f32 {
         x.exp2()
     }
+    pub(crate) fn ceilf(x: f32) -> f32 {
+        x.ceil()
+    }
     pub(crate) fn powf(x: f32, y: f32) -> f32 {
         x.powf(y)
     }
@@ -46,6 +49,9 @@ mod imp {
     }
     pub(crate) fn exp2f(x: f32) -> f32 {
         libm::exp2f(x)
+    }
+    pub(crate) fn ceilf(x: f32) -> f32 {
+        libm::ceilf(x)
     }
     pub(crate) fn powf(x: f32, y: f32) -> f32 {
         libm::powf(x, y)

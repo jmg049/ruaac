@@ -3,9 +3,9 @@
 [![MSRV](https://img.shields.io/badge/rustc-1.85%2B-orange.svg)](https://blog.rust-lang.org/2025/02/20/Rust-1.85.0.html)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-A pure-Rust AAC-LC decoder ([ISO/IEC 14496-3](https://www.iso.org/standard/76383.html)) for raw
-access units: the payload of an MP4 sample or an ADTS frame. No C, no FFI, `no_std` + `alloc`,
-no dependencies.
+A pure-Rust AAC-LC decoder and encoder ([ISO/IEC 14496-3](https://www.iso.org/standard/76383.html))
+for raw access units: the payload of an MP4 sample or an ADTS frame. No C, no FFI. The decoder is
+`no_std` + `alloc` with no dependencies; the encoder needs `std` (default) or the `libm` feature.
 
 > Passes the ISO/IEC 14496-26 AAC-LC conformance streams it supports, and matches ffmpeg's native
 > decoder sample for sample (within 6e-7) on a corpus of music, speech and test signals.
@@ -72,6 +72,60 @@ bands too, except where a stream signals correlated noise in a channel pair, whi
 the standard defines and ffmpeg does not. Against any other decoder (the ISO reference, fdk-aac,
 Apple's) noise bands cannot match sample for sample; only their energy can.
 
+## Encoding
+
+```rust
+use ruaac::{AacEncoder, EncoderOptions};
+
+let mut encoder = AacEncoder::new(&EncoderOptions::new(48_000, 2).bitrate(128_000))?;
+let asc = encoder.config().to_bytes(); // AudioSpecificConfig for the MP4 `esds` box
+let mut au = Vec::new();
+for frame in planar_frames {           // channel c at frame[c * 1024..(c + 1) * 1024]
+    if encoder.encode(frame, &mut au)? {
+        // au holds one access unit
+    }
+}
+while encoder.finish(&mut au)? {
+    // the last access units
+}
+let (priming, padding) = (encoder.priming(), encoder.padding()); // for iTunSMPB or an edit list
+```
+
+The encoder: sine windows with block switching on detected transients (grouped short windows),
+a band-wise psychoacoustic model in the manner of ISO/IEC 13818-7 model 2 (Bark-domain
+spreading, tonality-dependent signal-to-mask ratio, pre-echo control), mid/side per band, TNS on
+long windows, scalefactors predicted from the masking threshold with one global offset searched
+to fit the frame's bit budget, codebooks and sections chosen by dynamic programming, and a bit
+reservoir. Rate control is a constant bit rate (`bitrate`) or constant quality (`quality`, 1 to
+10). Mono to 5.1 (channel configurations 1 to 6) and 7.1 (configuration 7), in AAC channel order.
+No PNS, intensity stereo or pulse data yet.
+
+Quality against ffmpeg 8's native `aac` encoder at the same bit rate, ViSQOL v3 (audio mode)
+MOS-LQO on the ViSQOL test recordings, both streams decoded by ffmpeg with the 1024 priming
+samples removed:
+
+| Item (48 kHz stereo) | 64 kb/s ruaac / ffmpeg | 96 kb/s | 128 kb/s |
+|---|---|---|---|
+| castanets | 4.06 / 4.08 | 4.51 / 4.15 | 4.61 / 4.50 |
+| glockenspiel | 4.44 / 4.39 | 4.67 / 4.49 | 4.70 / 4.53 |
+| guitar | 4.20 / 3.98 | 4.39 / 4.19 | 4.47 / 4.45 |
+| harpsichord | 4.18 / 4.03 | 4.50 / 4.25 | 4.60 / 4.51 |
+| piano (moonlight) | 4.64 / 4.65 | 4.68 / 4.68 | 4.70 / 4.70 |
+| soprano | 4.18 / 3.75 | 4.38 / 3.93 | 4.50 / 4.35 |
+| pop mix (steely) | 3.63 / 3.95 | 4.08 / 4.08 | 4.29 / 4.32 |
+
+Speech (16 kHz mono, scored at 48 kHz): 4.50 / 4.51 at 24 kb/s, 4.58 / 4.57 at 32 kb/s, 4.68 / 4.69
+at 48 kb/s. ruaac scores higher on most music, lower on the pop mix at 64 kb/s, and about the same
+on speech. Its waveform SNR is lower than ffmpeg's in every case (for example 11 dB against 22 dB
+on the guitar at 128 kb/s): it spends bits where the masking model and ViSQOL say they are heard,
+including quiet high-frequency detail, rather than on waveform accuracy. libfdk_aac was not
+available for comparison. Every stream the tests produce decodes in ffmpeg to the same samples as
+in ruaac (within 2e-7, or 1.2e-4 where TNS's recursive filter amplifies float rounding).
+
+Encode speed, ten minutes of stereo 44.1 kHz at 128 kb/s, interleaved runs: ruaac 2.5 s (median
+of 5, `examples/encode_adts`), ffmpeg's encoder 7.3 s (one thread or default threads).
+`cargo bench --bench encode` repeats the comparison.
+
 ## Conformance and accuracy
 
 Checked against the ISO/IEC 14496-26 conformance bitstreams (the free `compressedMp4` and
@@ -106,8 +160,8 @@ comparison with Criterion.
 ## Patents
 
 The MPEG-2 and MPEG-4 AAC-LC patents from the 1990s have expired in most jurisdictions. Some
-HE-AAC (SBR and PS) patents may still be in force; this crate implements AAC-LC only and does not
-apply SBR or PS. Via LA still licenses AAC; check your own situation if you ship a product.
+HE-AAC (SBR and PS) patents may still be in force; this crate implements AAC-LC only, encodes no
+SBR or PS and does not apply them when decoding. Via LA still licenses AAC; check your own situation if you ship a product.
 
 ## License
 
