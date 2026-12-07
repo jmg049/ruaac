@@ -87,9 +87,21 @@ about 135 dB SNR. `cargo test` runs these comparisons when ffmpeg is installed.
 
 ## Performance
 
-See the table in the CHANGELOG entry for the release; `cargo bench --bench decode` decodes ten
-minutes of stereo 44.1 kHz AAC-LC at 128 kb/s from memory and runs `ffmpeg -i file.aac -f f32le -`
-on the same file in the same run.
+Ten minutes of stereo 44.1 kHz AAC-LC at 128 kb/s (25 841 access units), decoded from memory on
+one core, against ffmpeg 8's native decoder on the same file, runs interleaved on a shared
+machine (median and interquartile range of 15 runs each):
+
+| Decoder | Median | IQR | CPU time |
+|---|---|---|---|
+| ruaac (`examples/decode_adts`, including reading the file) | 269 ms | 267-278 ms | 265 ms |
+| `ffmpeg -threads 1 -i f.aac -f f32le /dev/null` | 293 ms | 282-338 ms | about 610 ms |
+| `ffmpeg -threads 1 -i f.aac -f null -` | 282 ms | 267-319 ms | about 600 ms |
+
+ruaac matches ffmpeg's wall time on one thread while using less than half its CPU time (ffmpeg
+runs demuxing and output in threads of their own); Python's AAC readers (`torchaudio`, `pydub`,
+`audioread`) all go through ffmpeg. The IMDCT uses AVX when the CPU has it, chosen at run time,
+with results identical to the baseline build. `cargo bench --bench decode` repeats the
+comparison with Criterion.
 
 ## Patents
 
