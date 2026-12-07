@@ -30,6 +30,9 @@ const fn bit_reverse_table<const N: usize>(bits: u32) -> [u16; N] {
 
 static BITREV_512: [u16; 512] = bit_reverse_table::<512>(LONG_BITS);
 static BITREV_64: [u16; 64] = bit_reverse_table::<64>(SHORT_BITS);
+/// 3-bit reversal, the chunk order of the 64-point FFT's first pass in the AVX2 kernel.
+#[cfg(target_arch = "x86_64")]
+static REV_3: [u16; 8] = bit_reverse_table::<8>(3);
 
 /// Radix-2 decimation-in-time FFT of `N` points on split arrays. The input is `src_re`/`src_im`
 /// in natural order; the first three stages run as one radix-8 pass with constant twiddles that
@@ -135,6 +138,17 @@ fn dct4<const M: usize, const H: usize>(
     bitrev: &[u16; H],
     scale: f32,
 ) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::cpu::has_avx2_fma() {
+        let chunk_rev: &[u16] = if H == 512 { &BITREV_64 } else { &REV_3 };
+        // SAFETY: `has_avx2_fma` checked with CPUID and XGETBV that the CPU and the OS support AVX2
+        // and FMA, the only requirement of the kernel.
+        #[allow(unsafe_code)]
+        unsafe {
+            crate::mdct_avx2::dct4::<M, H>(x, re, im, u, tables, chunk_rev, scale)
+        };
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     if crate::cpu::has_avx() {
         // SAFETY: `has_avx` checked with CPUID and XGETBV that the CPU and the OS support AVX, the
@@ -419,6 +433,41 @@ mod tests {
                 dct4_avx::<1024, 512>(&x, &mut re, &mut im, &mut u, &tables, &BITREV_512, 1.0)
             };
             assert_eq!(base, u);
+        }
+    }
+
+    /// The AVX2 kernel against the baseline, long and short, to float rounding (FMA rounds once).
+    /// Under Miri it runs when the build enables AVX2 and FMA (`-C target-feature=+avx2,+fma`).
+    #[test]
+    fn avx2_and_baseline_kernels_agree() {
+        #[cfg(target_arch = "x86_64")]
+        if cfg!(all(target_feature = "avx2", target_feature = "fma")) || crate::cpu::has_avx2_fma() {
+            fn check<const M: usize, const H: usize>(tables: [&[f32]; 4], bitrev: &[u16; H], chunk_rev: &[u16]) {
+                for seed in 1..4 {
+                    let x: [f32; M] = signal(M, seed).try_into().unwrap();
+                    let (mut re, mut im, mut u) = ([0.0; H], [0.0; H], [0.0; M]);
+                    dct4_body::<M, H>(&x, &mut re, &mut im, &mut u, &tables, bitrev, 0.5);
+                    let base = u;
+                    // SAFETY: the CPU (or the build, under Miri) supports AVX2 and FMA.
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        crate::mdct_avx2::dct4::<M, H>(&x, &mut re, &mut im, &mut u, &tables, chunk_rev, 0.5)
+                    };
+                    let peak = base.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+                    let err = base.iter().zip(&u).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+                    assert!(err <= peak * 2e-6, "M = {M}: error {err} for peak {peak}");
+                }
+            }
+            check::<1024, 512>(
+                [&ROT_LONG_RE, &ROT_LONG_IM, &POST_LONG_RE, &POST_LONG_IM],
+                &BITREV_512,
+                &BITREV_64,
+            );
+            check::<128, 64>(
+                [&ROT_SHORT_RE, &ROT_SHORT_IM, &POST_SHORT_RE, &POST_SHORT_IM],
+                &BITREV_64,
+                &REV_3,
+            );
         }
     }
 

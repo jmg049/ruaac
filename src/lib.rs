@@ -120,6 +120,8 @@ mod error;
 mod fmath;
 mod huffman;
 mod mdct;
+#[cfg(target_arch = "x86_64")]
+mod mdct_avx2;
 mod tables;
 mod window;
 

@@ -493,13 +493,65 @@ fn pair_unsigned(e: u32, bits: u64) -> (i32, i32) {
     ((y ^ negy) - negy, (z ^ negz) - negz)
 }
 
+/// The next bits of the stream in a register, MSB first, refilled from a load issued before the
+/// codewords that use the current bits are decoded, so the load is off the dependency chain.
+///
+/// Every bit of `cache` is either the stream's bit at that position or zero; the first `count` are
+/// the stream's, and they end at bit position `end`.
+struct BitCache {
+    cache: u64,
+    count: u32,
+    end: usize,
+}
+
+impl BitCache {
+    #[inline(always)]
+    fn new(br: &BitReader<'_>, pos: usize) -> Self {
+        Self {
+            cache: br.word_at(pos),
+            count: 57,
+            end: pos + 57,
+        }
+    }
+
+    /// Bit position of the first cached bit.
+    #[inline(always)]
+    fn pos(&self) -> usize {
+        self.end - self.count as usize
+    }
+
+    /// The word that [`merge`](Self::merge) appends; load it before consuming.
+    #[inline(always)]
+    fn next(&self, br: &BitReader<'_>) -> u64 {
+        br.word_at(self.end)
+    }
+
+    /// Drops `n` bits, `1 <= n <= count`.
+    #[inline(always)]
+    fn consume(&mut self, n: u32) {
+        self.cache <<= n;
+        self.count -= n;
+    }
+
+    /// Appends `w`, the word loaded by [`next`](Self::next) (at least 57 valid bits) before the
+    /// last consumption. `count < 64` because every codeword consumes at least one bit; afterwards
+    /// `count >= 57`.
+    #[inline(always)]
+    fn merge(&mut self, w: u64) {
+        self.cache |= w >> self.count;
+        let add = core::cmp::min(64 - self.count, 57);
+        self.count += add;
+        self.end += add as usize;
+    }
+}
+
 /// Decodes the quantised values of one band of one window with spectral codebook `cb` (1..=11).
 /// `dst.len()` is a multiple of 4 (every band width is), so the 4- and 2-tuples tile it.
 ///
 /// Every leaf describes its whole codeword (length, sign bits, values), so a codeword costs one
-/// table lookup and its sign bits come from the same 64-bit word. Two codewords of books 1 to 10
-/// fit in one word (at most 20 bits each with their signs, of at least 57 valid), so those books
-/// decode two codewords per load. Book 11 decodes one at a time because of its escapes.
+/// table lookup and its sign bits come from the same cached word. Books 1 to 10 decode two
+/// codewords (at most 20 bits each with their signs) per refill of the [`BitCache`]; book 11
+/// decodes one at a time because of its escapes.
 #[inline]
 fn decode_band<T: Copy>(
     br: &mut BitReader<'_>,
@@ -510,25 +562,30 @@ fn decode_band<T: Copy>(
     let Some(book) = SPECTRAL.get(usize::from(cb) - 1) else {
         return Ok(());
     };
-    let mut pos = br.pos();
+    let mut c = BitCache::new(br, br.pos());
     match cb {
         1..=4 => {
             let unsigned = cb > 2;
             let mut eights = dst.chunks_exact_mut(8);
             for t in &mut eights {
-                let w = br.word_at(pos);
-                let e1 = book.lookup(w);
-                let w2 = w << (e1 & 31);
+                let next = c.next(br);
+                let w1 = c.cache;
+                let e1 = book.lookup(w1);
+                c.consume(e1 & 31);
+                let w2 = c.cache;
                 let e2 = book.lookup(w2);
-                pos += ((e1 & 31) + (e2 & 31)) as usize;
+                c.consume(e2 & 31);
+                c.merge(next);
                 let (a, b) = t.split_at_mut(4);
-                quad(a, e1, w, unsigned, &out);
+                quad(a, e1, w1, unsigned, &out);
                 quad(b, e2, w2, unsigned, &out);
             }
             for t in eights.into_remainder().chunks_exact_mut(4) {
-                let w = br.word_at(pos);
+                let next = c.next(br);
+                let w = c.cache;
                 let e = book.lookup(w);
-                pos += (e & 31) as usize;
+                c.consume(e & 31);
+                c.merge(next);
                 quad(t, e, w, unsigned, &out);
             }
         },
@@ -549,31 +606,36 @@ fn decode_band<T: Copy>(
                 }
             };
             for t in dst.chunks_exact_mut(4) {
-                let w = br.word_at(pos);
-                let e1 = book.lookup(w);
-                let w2 = w << (e1 & 31);
+                let next = c.next(br);
+                let w1 = c.cache;
+                let e1 = book.lookup(w1);
+                c.consume(e1 & 31);
+                let w2 = c.cache;
                 let e2 = book.lookup(w2);
-                pos += ((e1 & 31) + (e2 & 31)) as usize;
+                c.consume(e2 & 31);
+                c.merge(next);
                 let (a, b) = t.split_at_mut(2);
-                pair(a, e1, w);
+                pair(a, e1, w1);
                 pair(b, e2, w2);
             }
         },
         _ => {
             for t in dst.chunks_exact_mut(2) {
-                let w = br.word_at(pos);
+                let next = c.next(br);
+                let w = c.cache;
                 let e = book.lookup(w);
-                pos += (e & 31) as usize;
+                c.consume(e & 31);
+                c.merge(next);
                 let (mut y, mut z) = pair_unsigned(e, w);
                 if y.abs() == 16 || z.abs() == 16 {
-                    br.set_pos(pos);
+                    br.set_pos(c.pos());
                     if y.abs() == 16 {
                         y = y.signum() * read_escape(br)?;
                     }
                     if z.abs() == 16 {
                         z = z.signum() * read_escape(br)?;
                     }
-                    pos = br.pos();
+                    c = BitCache::new(br, br.pos());
                 }
                 if let [a, b] = t {
                     *a = out(y);
@@ -582,7 +644,7 @@ fn decode_band<T: Copy>(
             }
         },
     }
-    br.set_pos(pos);
+    br.set_pos(c.pos());
     Ok(())
 }
 
