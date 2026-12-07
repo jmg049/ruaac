@@ -164,6 +164,10 @@ pub(crate) struct Ics {
     pub(crate) tns: Tns,
     /// Dequantised spectrum, window `w` at `w * 128`.
     pub(crate) coef: [f32; 1024],
+    /// Sections of the first window group as `(codebook, first band, end band)`; `num_sections`
+    /// of them are valid and they tile `0..max_sfb`.
+    sections: [(u8, u8, u8); 64],
+    num_sections: usize,
 }
 
 impl Ics {
@@ -175,6 +179,8 @@ impl Ics {
             sf: [0; BANDS],
             tns: Tns::default(),
             coef: [0.0; 1024],
+            sections: [(0, 0, 0); 64],
+            num_sections: 0,
         }
     }
 
@@ -210,6 +216,7 @@ impl Ics {
     fn read_section_data(&mut self, br: &mut BitReader<'_>) -> Result<(), DecodeError> {
         let (bits, esc) = if self.info.is_short() { (3, 7) } else { (5, 31) };
         let max_sfb = self.info.max_sfb;
+        self.num_sections = 0;
         for g in 0..self.info.num_groups {
             let row = g * GROUP_STRIDE;
             let mut k = 0;
@@ -234,6 +241,13 @@ impl Ics {
                 }
                 if let Some(bands) = self.band_type.get_mut(row + k..row + k + len) {
                     bands.fill(cb);
+                }
+                if g == 0 {
+                    // At most `max_sfb <= 51` sections, each at least one band long.
+                    if let Some(sec) = self.sections.get_mut(self.num_sections) {
+                        *sec = (cb, k as u8, (k + len) as u8);
+                        self.num_sections += 1;
+                    }
                 }
                 k += len;
             }
@@ -362,11 +376,51 @@ impl Ics {
         Ok(())
     }
 
+    /// [`read_spectral`](Self::read_spectral) for a long window without pulses, the common case.
+    /// The coefficients of a section (consecutive bands with one codebook) are contiguous, so a
+    /// section decodes in one call, unscaled, and each band is then scaled by its gain.
+    fn read_spectral_long(&mut self, br: &mut BitReader<'_>) -> Result<(), DecodeError> {
+        let info = self.info;
+        let sections = self.sections.get(..self.num_sections).unwrap_or(&[]);
+        for &(cb, first, end) in sections {
+            let (start, stop) = (info.edge(usize::from(first)), info.edge(usize::from(end)));
+            let Some(dst) = self.coef.get_mut(start..stop) else {
+                break;
+            };
+            if cb == ZERO_HCB || cb > ESC_HCB {
+                dst.fill(0.0);
+            } else {
+                decode_band_f32(br, cb, dst, 1.0)?;
+            }
+        }
+        // Scale every band, whatever its codebook: bands without spectral data hold zeros here,
+        // and every gain is finite.
+        for (b, &sf) in self.sf.iter().enumerate().take(info.max_sfb) {
+            let gain = pow2_quarter(sf - 100);
+            let (a, z) = info.band(b);
+            if let Some(band) = self.coef.get_mut(a..z) {
+                for v in band {
+                    *v *= gain;
+                }
+            }
+        }
+        if let Some(dst) = self.coef.get_mut(info.edge(info.max_sfb)..) {
+            dst.fill(0.0);
+        }
+        if br.overrun() {
+            return Err(DecodeError::Truncated);
+        }
+        Ok(())
+    }
+
     /// Reads `spectral_data()` and dequantises it into `coef`: `sign(q) * |q|^(4/3) *
     /// 2^((sf - 100) / 4)` in spectral bands, zero elsewhere (noise and intensity bands are filled
     /// later). Pulses (long windows only) are added to the quantised values of the band they fall in.
     fn read_spectral(&mut self, br: &mut BitReader<'_>, pulse: Option<&Pulse>) -> Result<(), DecodeError> {
         let info = self.info;
+        if pulse.is_none() && !info.is_short() {
+            return self.read_spectral_long(br);
+        }
         // Every coefficient is written below: decoded bands here, other bands as zeros, and the
         // range above `max_sfb` in each window after the loop.
         // Widest band: 96 coefficients (the last long band at 44.1 and 48 kHz).
