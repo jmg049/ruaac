@@ -784,7 +784,7 @@ impl AacEncoder {
         }
         // Fill: in bit-rate mode, spend what the reservoir cannot hold.
         if let RateControl::Bitrate(_) = self.rate {
-            let used = (w.len_bits() + 3 + 7) / 8 * 8;
+            let used = (w.len_bits() + 3).div_ceil(8) * 8;
             let after = self.reservoir + i64::from(self.mean_bits) - used as i64;
             let mut excess_bytes = ((after - self.reservoir_max).max(0) / 8) as usize;
             let _ = budget;

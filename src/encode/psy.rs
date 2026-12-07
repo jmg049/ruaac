@@ -46,7 +46,10 @@ impl BandModel {
         let bark = |f: f64| 13.0 * fmath::atan(0.00076 * f) + 3.5 * fmath::atan((f / 7500.0) * (f / 7500.0));
         let centres: Vec<f64> = edges
             .windows(2)
-            .map(|w| bark((f64::from(w[0]) + f64::from(w[1])) * 0.5 * hz_per_bin))
+            .map(|w| {
+                let (a, b) = edge_pair(w);
+                bark((a + b) * 0.5 * hz_per_bin)
+            })
             .collect();
         let mut spread = Vec::with_capacity(num_swb * num_swb);
         for &zi in &centres {
@@ -62,7 +65,7 @@ impl BandModel {
             .map(|w| {
                 // Lowest point of the threshold in quiet over the band.
                 let mut lowest = f64::INFINITY;
-                let (a, b) = (f64::from(w[0]), f64::from(w[1]));
+                let (a, b) = edge_pair(w);
                 let steps = 4;
                 for s in 0..=steps {
                     let f = ((a + (b - a) * f64::from(s) / f64::from(steps)) * hz_per_bin).max(20.0) / 1000.0;
@@ -75,6 +78,14 @@ impl BandModel {
             })
             .collect();
         Self { spread, ath, num_swb }
+    }
+}
+
+/// The two edges of a `windows(2)` item.
+fn edge_pair(w: &[u16]) -> (f64, f64) {
+    match w {
+        [a, b] => (f64::from(*a), f64::from(*b)),
+        _ => (0.0, 0.0),
     }
 }
 
