@@ -15,7 +15,10 @@ fn decoder_for(data: &[u8]) -> (AacDecoder, Vec<&[u8]>) {
     let frames = adts_frames(data);
     let f = &frames[0];
     let config = AudioSpecificConfig::from_adts(f.profile, f.sampling_index, f.channel_config).unwrap();
-    (AacDecoder::new(&config).unwrap(), frames.iter().map(|f| f.payload).collect())
+    (
+        AacDecoder::new(&config).unwrap(),
+        frames.iter().map(|f| f.payload).collect(),
+    )
 }
 
 fn decode_all(dec: &mut AacDecoder, aus: &[&[u8]]) -> Vec<Vec<f32>> {
@@ -71,7 +74,13 @@ fn reset_restarts_identically() {
 fn output_too_small_is_an_error() {
     let (mut dec, aus) = decoder_for(STEREO);
     let mut pcm = vec![0.0; 1024];
-    assert_eq!(dec.decode(aus[0], &mut pcm), Err(DecodeError::OutputTooSmall { needed: 2048, given: 1024 }));
+    assert_eq!(
+        dec.decode(aus[0], &mut pcm),
+        Err(DecodeError::OutputTooSmall {
+            needed: 2048,
+            given: 1024
+        })
+    );
 }
 
 /// SplitMix64, for reproducible corruption.

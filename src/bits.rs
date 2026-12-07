@@ -29,7 +29,12 @@ impl<'a> BitReader<'a> {
         if len > max_byte {
             return None;
         }
-        Some(Self { buf, pos: 0, end: len * 8, max_byte })
+        Some(Self {
+            buf,
+            pos: 0,
+            end: len * 8,
+            max_byte,
+        })
     }
 
     /// The next 64 bits, MSB first. Bits past the data are the padding.

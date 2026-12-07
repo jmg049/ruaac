@@ -2,7 +2,14 @@
 //!
 //! Container parsing here exists only for tests; the crate itself takes raw access units.
 
-#![allow(dead_code, clippy::needless_range_loop, clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+#![allow(
+    dead_code,
+    clippy::needless_range_loop,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -17,7 +24,12 @@ pub fn scratch() -> PathBuf {
 }
 
 pub fn ffmpeg_available() -> bool {
-    Command::new("ffmpeg").arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+    Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 /// Runs ffmpeg with `args` (after `-y -hide_banner -loglevel error`), panicking on failure.
@@ -27,7 +39,12 @@ pub fn ffmpeg(args: &[&str]) {
         .args(args)
         .output()
         .unwrap();
-    assert!(out.status.success(), "ffmpeg {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "ffmpeg {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 /// Encodes `input_args` (lavfi source or file input arguments) to an ADTS file named `name` with
@@ -56,7 +73,10 @@ pub fn ffmpeg_decode(path: &Path, channels: usize) -> Vec<f32> {
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let _ = channels;
-    out.stdout.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
+    out.stdout
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect()
 }
 
 /// One ADTS frame: the header fields the decoder needs and the raw data block.
@@ -82,7 +102,12 @@ pub fn adts_frames(data: &[u8]) -> Vec<AdtsFrame<'_>> {
         let blocks = (h[6] & 3) as usize + 1;
         assert_eq!(blocks, 1, "multi-block ADTS frames are not used by the tests");
         let header = if protection_absent { 7 } else { 9 };
-        frames.push(AdtsFrame { profile, sampling_index, channel_config, payload: &data[pos + header..pos + frame_len] });
+        frames.push(AdtsFrame {
+            profile,
+            sampling_index,
+            channel_config,
+            payload: &data[pos + header..pos + frame_len],
+        });
         pos += frame_len;
     }
     frames
@@ -98,7 +123,9 @@ pub fn ruaac_decode(data: &[u8]) -> (usize, Vec<f32>) {
     let mut out = Vec::new();
     let mut channels = dec.channels();
     for (i, f) in frames.iter().enumerate() {
-        let info = dec.decode(f.payload, &mut planar).unwrap_or_else(|e| panic!("frame {i}: {e}"));
+        let info = dec
+            .decode(f.payload, &mut planar)
+            .unwrap_or_else(|e| panic!("frame {i}: {e}"));
         channels = info.channels;
         for n in 0..info.samples {
             for c in 0..channels {
@@ -128,8 +155,17 @@ pub fn diff(a: &[f32], b: &[f32]) -> Diff {
         sig += (b[i] as f64).powi(2);
         err += (d as f64).powi(2);
     }
-    let snr_db = if err == 0.0 { f64::INFINITY } else { 10.0 * (sig / err).log10() };
-    Diff { max_abs, snr_db, len_a: a.len(), len_b: b.len() }
+    let snr_db = if err == 0.0 {
+        f64::INFINITY
+    } else {
+        10.0 * (sig / err).log10()
+    };
+    Diff {
+        max_abs,
+        snr_db,
+        len_a: a.len(),
+        len_b: b.len(),
+    }
 }
 
 /// Reorders the channels of `theirs` (interleaved) to best match `ours`: ffmpeg outputs its own
@@ -140,12 +176,17 @@ pub fn match_channels(ours: &[f32], theirs: &[f32], channels: usize) -> Vec<f32>
     }
     let frames = ours.len().min(theirs.len()) / channels;
     let err = |a: usize, b: usize| -> f64 {
-        (0..frames).map(|n| ((ours[n * channels + a] - theirs[n * channels + b]) as f64).powi(2)).sum()
+        (0..frames)
+            .map(|n| ((ours[n * channels + a] - theirs[n * channels + b]) as f64).powi(2))
+            .sum()
     };
     let mut map = vec![0; channels];
     let mut used = vec![false; channels];
     for a in 0..channels {
-        let best = (0..channels).filter(|&b| !used[b]).min_by(|&x, &y| err(a, x).total_cmp(&err(a, y))).unwrap();
+        let best = (0..channels)
+            .filter(|&b| !used[b])
+            .min_by(|&x, &y| err(a, x).total_cmp(&err(a, y)))
+            .unwrap();
         used[best] = true;
         map[a] = best;
     }
@@ -186,7 +227,11 @@ fn boxes(data: &[u8]) -> Vec<([u8; 4], &[u8])> {
 fn child<'a>(data: &'a [u8], path: &[&[u8; 4]]) -> &'a [u8] {
     let mut cur = data;
     for kind in path {
-        cur = boxes(cur).into_iter().find(|(k, _)| k == *kind).unwrap_or_else(|| panic!("no {:?}", kind)).1;
+        cur = boxes(cur)
+            .into_iter()
+            .find(|(k, _)| k == *kind)
+            .unwrap_or_else(|| panic!("no {:?}", kind))
+            .1;
     }
     cur
 }
@@ -248,13 +293,24 @@ pub fn mp4_access_units(file: &[u8]) -> (Vec<u8>, Vec<Vec<u8>>) {
     let stsz = child(stbl, &[b"stsz"]);
     let fixed = be32(&stsz[4..]) as usize;
     let count = be32(&stsz[8..]) as usize;
-    let sizes: Vec<usize> =
-        (0..count).map(|i| if fixed != 0 { fixed } else { be32(&stsz[12 + 4 * i..]) as usize }).collect();
+    let sizes: Vec<usize> = (0..count)
+        .map(|i| {
+            if fixed != 0 {
+                fixed
+            } else {
+                be32(&stsz[12 + 4 * i..]) as usize
+            }
+        })
+        .collect();
     let offsets: Vec<u64> = if let Some((_, stco)) = boxes(stbl).into_iter().find(|(k, _)| k == b"stco") {
-        (0..be32(&stco[4..]) as usize).map(|i| be32(&stco[8 + 4 * i..]) as u64).collect()
+        (0..be32(&stco[4..]) as usize)
+            .map(|i| be32(&stco[8 + 4 * i..]) as u64)
+            .collect()
     } else {
         let co64 = child(stbl, &[b"co64"]);
-        (0..be32(&co64[4..]) as usize).map(|i| u64::from_be_bytes(co64[8 + 8 * i..16 + 8 * i].try_into().unwrap())).collect()
+        (0..be32(&co64[4..]) as usize)
+            .map(|i| u64::from_be_bytes(co64[8 + 8 * i..16 + 8 * i].try_into().unwrap()))
+            .collect()
     };
     let stsc = child(stbl, &[b"stsc"]);
     let runs: Vec<(usize, usize)> = (0..be32(&stsc[4..]) as usize)
@@ -286,7 +342,9 @@ pub fn ruaac_decode_aus(asc: &[u8], aus: &[Vec<u8>]) -> (usize, Vec<f32>) {
     let mut planar = vec![0.0f32; channels * 1024];
     let mut out = Vec::new();
     for (i, au) in aus.iter().enumerate() {
-        let info = dec.decode(au, &mut planar).unwrap_or_else(|e| panic!("access unit {i}: {e}"));
+        let info = dec
+            .decode(au, &mut planar)
+            .unwrap_or_else(|e| panic!("access unit {i}: {e}"));
         for n in 0..info.samples {
             for c in 0..channels {
                 out.push(planar[c * 1024 + n]);
@@ -315,13 +373,25 @@ pub fn encode_mp4(name: &str, input_args: &[&str], encoder_args: &[&str]) -> Pat
 /// kept (the same samples ruaac returns).
 pub fn ffmpeg_decode_mp4_raw(path: &Path) -> Vec<f32> {
     let out = Command::new("ffmpeg")
-        .args(["-hide_banner", "-loglevel", "error", "-ignore_editlist", "1", "-c:a", "aac", "-i"])
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-ignore_editlist",
+            "1",
+            "-c:a",
+            "aac",
+            "-i",
+        ])
         .arg(path)
         .args(["-f", "f32le", "-c:a", "pcm_f32le", "-"])
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    out.stdout.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
+    out.stdout
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect()
 }
 
 /// Reads a PCM WAV (16 or 24-bit integer, or 32-bit float). Returns (channels, interleaved samples
@@ -344,12 +414,18 @@ pub fn read_wav(path: &Path) -> (usize, Vec<f32>) {
             }
         } else if id == b"data" {
             let samples = match (format, bits) {
-                (1, 16) => body.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect(),
+                (1, 16) => body
+                    .chunks_exact(2)
+                    .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
+                    .collect(),
                 (1, 24) => body
                     .chunks_exact(3)
                     .map(|b| (i32::from_le_bytes([0, b[0], b[1], b[2]]) >> 8) as f32 / 8_388_608.0)
                     .collect(),
-                (3, 32) => body.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect(),
+                (3, 32) => body
+                    .chunks_exact(4)
+                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                    .collect(),
                 other => panic!("unsupported wav format {other:?}"),
             };
             return (channels, samples);

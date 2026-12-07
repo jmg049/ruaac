@@ -5,8 +5,9 @@ pub(crate) mod generated;
 pub(crate) mod huffman_data;
 
 /// Sampling frequencies by sampling frequency index (ISO/IEC 14496-3 Table 1.18).
-pub(crate) const SAMPLE_RATES: [u32; 13] =
-    [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
+pub(crate) const SAMPLE_RATES: [u32; 13] = [
+    96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350,
+];
 
 /// Scalefactor band layout for one sampling frequency: band edges for long and short windows.
 pub(crate) struct BandLayout {
@@ -47,8 +48,7 @@ const SWB_64_LONG: [u16; 48] = [
 ];
 const SWB_48_LONG: [u16; 50] = [
     0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 48, 56, 64, 72, 80, 88, 96, 108, 120, 132, 144, 160, 176, 196, 216, 240,
-    264, 292, 320, 352, 384, 416, 448, 480, 512, 544, 576, 608, 640, 672, 704, 736, 768, 800, 832, 864, 896, 928,
-    1024,
+    264, 292, 320, 352, 384, 416, 448, 480, 512, 544, 576, 608, 640, 672, 704, 736, 768, 800, 832, 864, 896, 928, 1024,
 ];
 const SWB_48_SHORT: [u16; 15] = [0, 4, 8, 12, 16, 20, 28, 36, 44, 56, 68, 80, 96, 112, 128];
 const SWB_32_LONG: [u16; 52] = [
@@ -62,31 +62,96 @@ const SWB_24_LONG: [u16; 48] = [
 ];
 const SWB_24_SHORT: [u16; 16] = [0, 4, 8, 12, 16, 20, 24, 28, 36, 44, 52, 64, 76, 92, 108, 128];
 const SWB_16_LONG: [u16; 44] = [
-    0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 100, 112, 124, 136, 148, 160, 172, 184, 196, 212, 228, 244, 260,
-    280, 300, 320, 344, 368, 396, 424, 456, 492, 532, 572, 616, 664, 716, 772, 832, 896, 960, 1024,
+    0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 100, 112, 124, 136, 148, 160, 172, 184, 196, 212, 228, 244, 260, 280,
+    300, 320, 344, 368, 396, 424, 456, 492, 532, 572, 616, 664, 716, 772, 832, 896, 960, 1024,
 ];
 const SWB_16_SHORT: [u16; 16] = [0, 4, 8, 12, 16, 20, 24, 28, 32, 40, 48, 60, 72, 88, 108, 128];
 const SWB_8_LONG: [u16; 41] = [
-    0, 12, 24, 36, 48, 60, 72, 84, 96, 108, 120, 132, 144, 156, 172, 188, 204, 220, 236, 252, 268, 288, 308, 328,
-    348, 372, 396, 420, 448, 476, 508, 544, 580, 620, 664, 712, 764, 820, 880, 944, 1024,
+    0, 12, 24, 36, 48, 60, 72, 84, 96, 108, 120, 132, 144, 156, 172, 188, 204, 220, 236, 252, 268, 288, 308, 328, 348,
+    372, 396, 420, 448, 476, 508, 544, 580, 620, 664, 712, 764, 820, 880, 944, 1024,
 ];
 const SWB_8_SHORT: [u16; 16] = [0, 4, 8, 12, 16, 20, 24, 28, 36, 44, 52, 60, 72, 88, 108, 128];
 
 /// Band layouts by sampling frequency index.
 pub(crate) static BAND_LAYOUTS: [BandLayout; 13] = [
-    BandLayout { long: &SWB_96_LONG, short: &SWB_96_SHORT, tns_max_long: 31, tns_max_short: 9 },
-    BandLayout { long: &SWB_96_LONG, short: &SWB_96_SHORT, tns_max_long: 31, tns_max_short: 9 },
-    BandLayout { long: &SWB_64_LONG, short: &SWB_96_SHORT, tns_max_long: 34, tns_max_short: 10 },
-    BandLayout { long: &SWB_48_LONG, short: &SWB_48_SHORT, tns_max_long: 40, tns_max_short: 14 },
-    BandLayout { long: &SWB_48_LONG, short: &SWB_48_SHORT, tns_max_long: 42, tns_max_short: 14 },
-    BandLayout { long: &SWB_32_LONG, short: &SWB_48_SHORT, tns_max_long: 51, tns_max_short: 14 },
-    BandLayout { long: &SWB_24_LONG, short: &SWB_24_SHORT, tns_max_long: 46, tns_max_short: 14 },
-    BandLayout { long: &SWB_24_LONG, short: &SWB_24_SHORT, tns_max_long: 46, tns_max_short: 14 },
-    BandLayout { long: &SWB_16_LONG, short: &SWB_16_SHORT, tns_max_long: 42, tns_max_short: 14 },
-    BandLayout { long: &SWB_16_LONG, short: &SWB_16_SHORT, tns_max_long: 42, tns_max_short: 14 },
-    BandLayout { long: &SWB_16_LONG, short: &SWB_16_SHORT, tns_max_long: 42, tns_max_short: 14 },
-    BandLayout { long: &SWB_8_LONG, short: &SWB_8_SHORT, tns_max_long: 39, tns_max_short: 14 },
-    BandLayout { long: &SWB_8_LONG, short: &SWB_8_SHORT, tns_max_long: 39, tns_max_short: 14 },
+    BandLayout {
+        long: &SWB_96_LONG,
+        short: &SWB_96_SHORT,
+        tns_max_long: 31,
+        tns_max_short: 9,
+    },
+    BandLayout {
+        long: &SWB_96_LONG,
+        short: &SWB_96_SHORT,
+        tns_max_long: 31,
+        tns_max_short: 9,
+    },
+    BandLayout {
+        long: &SWB_64_LONG,
+        short: &SWB_96_SHORT,
+        tns_max_long: 34,
+        tns_max_short: 10,
+    },
+    BandLayout {
+        long: &SWB_48_LONG,
+        short: &SWB_48_SHORT,
+        tns_max_long: 40,
+        tns_max_short: 14,
+    },
+    BandLayout {
+        long: &SWB_48_LONG,
+        short: &SWB_48_SHORT,
+        tns_max_long: 42,
+        tns_max_short: 14,
+    },
+    BandLayout {
+        long: &SWB_32_LONG,
+        short: &SWB_48_SHORT,
+        tns_max_long: 51,
+        tns_max_short: 14,
+    },
+    BandLayout {
+        long: &SWB_24_LONG,
+        short: &SWB_24_SHORT,
+        tns_max_long: 46,
+        tns_max_short: 14,
+    },
+    BandLayout {
+        long: &SWB_24_LONG,
+        short: &SWB_24_SHORT,
+        tns_max_long: 46,
+        tns_max_short: 14,
+    },
+    BandLayout {
+        long: &SWB_16_LONG,
+        short: &SWB_16_SHORT,
+        tns_max_long: 42,
+        tns_max_short: 14,
+    },
+    BandLayout {
+        long: &SWB_16_LONG,
+        short: &SWB_16_SHORT,
+        tns_max_long: 42,
+        tns_max_short: 14,
+    },
+    BandLayout {
+        long: &SWB_16_LONG,
+        short: &SWB_16_SHORT,
+        tns_max_long: 42,
+        tns_max_short: 14,
+    },
+    BandLayout {
+        long: &SWB_8_LONG,
+        short: &SWB_8_SHORT,
+        tns_max_long: 39,
+        tns_max_short: 14,
+    },
+    BandLayout {
+        long: &SWB_8_LONG,
+        short: &SWB_8_SHORT,
+        tns_max_long: 39,
+        tns_max_short: 14,
+    },
 ];
 
 /// The sampling frequency index whose tables serve `rate` (ISO/IEC 14496-3 Table 4.82, used for

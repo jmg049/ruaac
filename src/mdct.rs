@@ -36,16 +36,14 @@ static BITREV_64: [u16; 64] = bit_reverse_table::<64>(SHORT_BITS);
 /// reads its inputs through the bit-reversal table, and the result is left in `re`/`im`.
 #[inline(always)]
 #[allow(clippy::indexing_slicing)] // chunks of 8, `bitrev[..] & (N-1) < N`, and the stage twiddle ranges `h-1..2h-1 <= 511`.
-fn fft_body<const N: usize>(
-    src_re: &[f32],
-    src_im: &[f32],
-    bitrev: &[u16; N],
-    re: &mut [f32; N],
-    im: &mut [f32; N],
-) {
+fn fft_body<const N: usize>(src_re: &[f32], src_im: &[f32], bitrev: &[u16; N], re: &mut [f32; N], im: &mut [f32; N]) {
     const H: f32 = core::f32::consts::FRAC_1_SQRT_2;
     let (src_re, src_im) = (&src_re[..N], &src_im[..N]);
-    for ((r, i), idx) in re.chunks_exact_mut(8).zip(im.chunks_exact_mut(8)).zip(bitrev.chunks_exact(8)) {
+    for ((r, i), idx) in re
+        .chunks_exact_mut(8)
+        .zip(im.chunks_exact_mut(8))
+        .zip(bitrev.chunks_exact(8))
+    {
         let mut xr = [0.0f32; 8];
         let mut xi = [0.0f32; 8];
         for k in 0..8 {
@@ -288,8 +286,7 @@ mod tests {
             .map(|i| {
                 let mut acc = 0.0f64;
                 for (k, &x) in spec.iter().enumerate() {
-                    acc += x as f64
-                        * (std::f64::consts::PI / m as f64 * (i as f64 + n0) * (k as f64 + 0.5)).cos();
+                    acc += x as f64 * (std::f64::consts::PI / m as f64 * (i as f64 + n0) * (k as f64 + 0.5)).cos();
                 }
                 acc * 2.0 / n as f64
             })
@@ -307,6 +304,24 @@ mod tests {
     }
 
     #[test]
+    fn avx_and_baseline_kernels_agree_bit_for_bit() {
+        #[cfg(target_arch = "x86_64")]
+        if crate::cpu::has_avx() {
+            let x: [f32; 1024] = signal(1024, 7).try_into().unwrap();
+            let tables: [&[f32]; 4] = [&ROT_LONG_RE, &ROT_LONG_IM, &POST_LONG_RE, &POST_LONG_IM];
+            let (mut re, mut im, mut u) = ([0.0; 512], [0.0; 512], [0.0; 1024]);
+            dct4_body::<1024, 512>(&x, &mut re, &mut im, &mut u, &tables, &BITREV_512, 1.0);
+            let base = u;
+            // SAFETY: `has_avx` returned true, the only requirement of `dct4_avx`.
+            #[allow(unsafe_code)]
+            unsafe {
+                dct4_avx::<1024, 512>(&x, &mut re, &mut im, &mut u, &tables, &BITREV_512, 1.0)
+            };
+            assert_eq!(base, u);
+        }
+    }
+
+    #[test]
     #[cfg_attr(miri, ignore)] // the O(N^2) reference is too slow under Miri
     fn long_matches_direct_formula() {
         let mut im = Imdct::new();
@@ -315,7 +330,11 @@ mod tests {
             let mut out = [0.0; 2048];
             im.long(&spec, &mut out, 1.0);
             let want = direct(&spec);
-            let err = out.iter().zip(&want).map(|(a, b)| (*a as f64 - b).abs()).fold(0.0, f64::max);
+            let err = out
+                .iter()
+                .zip(&want)
+                .map(|(a, b)| (*a as f64 - b).abs())
+                .fold(0.0, f64::max);
             assert!(err < 2e-6, "max error {err}");
         }
     }
@@ -329,7 +348,11 @@ mod tests {
             let mut out = [0.0; 256];
             im.short(&spec, &mut out, 1.0);
             let want = direct(&spec);
-            let err = out.iter().zip(&want).map(|(a, b)| (*a as f64 - b).abs()).fold(0.0, f64::max);
+            let err = out
+                .iter()
+                .zip(&want)
+                .map(|(a, b)| (*a as f64 - b).abs())
+                .fold(0.0, f64::max);
             assert!(err < 2e-6, "max error {err}");
         }
     }

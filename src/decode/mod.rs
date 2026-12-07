@@ -17,7 +17,9 @@ use self::ics::{BANDS, Ics, IcsInfo};
 use self::synth::{ChannelState, Synth};
 use self::tools::{MsMask, Noise};
 use crate::bits::{BitReader, PADDING};
-use crate::config::{AudioSpecificConfig, ChannelPosition, ElementKind, FRAME_LENGTH, Layout, ProgramConfig, SbrSignal};
+use crate::config::{
+    AudioSpecificConfig, ChannelPosition, ElementKind, FRAME_LENGTH, Layout, ProgramConfig, SbrSignal,
+};
 use crate::error::{ConfigError, DecodeError, Unsupported};
 use crate::tables::{BAND_LAYOUTS, BandLayout};
 
@@ -102,7 +104,9 @@ impl AacDecoder {
     /// # Ok(()) }
     /// ```
     pub fn new(config: &AudioSpecificConfig) -> Result<Self, ConfigError> {
-        let bands = BAND_LAYOUTS.get(config.table_index).ok_or(ConfigError::InvalidSampleRate)?;
+        let bands = BAND_LAYOUTS
+            .get(config.table_index)
+            .ok_or(ConfigError::InvalidSampleRate)?;
         let layout = config.layout.clone();
         let channels = layout.as_ref().map_or(0, |l| l.positions.len());
         Ok(Self {
@@ -111,7 +115,10 @@ impl AacDecoder {
             layout,
             buf: Vec::new(),
             ics: [Box::new(Ics::new(bands)), Box::new(Ics::new(bands))],
-            ms: Box::new(MsMask { present: 0, used: [false; BANDS] }),
+            ms: Box::new(MsMask {
+                present: 0,
+                used: [false; BANDS],
+            }),
             noise: Noise { state: Noise::SEED },
             noise_saved: Box::new([0; BANDS]),
             synth: Box::new(Synth::new()),
@@ -188,7 +195,10 @@ impl AacDecoder {
     pub fn decode(&mut self, access_unit: &[u8], out: &mut [f32]) -> Result<FrameInfo, DecodeError> {
         let channels = self.channels.len();
         if channels > 0 && out.len() < channels * FRAME_LENGTH {
-            return Err(DecodeError::OutputTooSmall { needed: channels * FRAME_LENGTH, given: out.len() });
+            return Err(DecodeError::OutputTooSmall {
+                needed: channels * FRAME_LENGTH,
+                given: out.len(),
+            });
         }
         self.buf.clear();
         self.buf.extend_from_slice(access_unit);
@@ -215,7 +225,11 @@ impl AacDecoder {
             match id {
                 ID_SCE | ID_LFE => {
                     let tag = br.read(4) as u8;
-                    let kind = if id == ID_SCE { ElementKind::Sce } else { ElementKind::Lfe };
+                    let kind = if id == ID_SCE {
+                        ElementKind::Sce
+                    } else {
+                        ElementKind::Lfe
+                    };
                     let ch = self.slot(kind, tag, &mut seen)?;
                     let [a, _] = &mut self.ics;
                     a.read(&mut br, self.bands, None)?;
@@ -292,7 +306,12 @@ impl AacDecoder {
                 }
             }
         }
-        Ok(FrameInfo { samples: FRAME_LENGTH, channels, sample_rate: self.config.sample_rate, sbr })
+        Ok(FrameInfo {
+            samples: FRAME_LENGTH,
+            channels,
+            sample_rate: self.config.sample_rate,
+            sbr,
+        })
     }
 
     /// Reads a channel pair element after its tag and applies the stereo tools.
@@ -327,7 +346,10 @@ impl AacDecoder {
             tools::intensity(l, r, &self.ms);
         } else {
             tools::pns(r, &mut self.noise, &mut self.noise_saved, None);
-            let off = MsMask { present: 0, used: [false; BANDS] };
+            let off = MsMask {
+                present: 0,
+                used: [false; BANDS],
+            };
             tools::intensity(l, r, &off);
         }
         tools::tns(l);
@@ -350,13 +372,19 @@ impl AacDecoder {
         // A PCE layout names the instance tags; a channel configuration matches by order.
         let by_tag = layout.slots.iter().find(|s| s.kind == kind && s.tag == Some(tag));
         let by_order = || layout.slots.iter().filter(|s| s.kind == kind).nth(n);
-        by_tag.or_else(by_order).map(|s| s.channel).ok_or(DecodeError::LayoutMismatch)
+        by_tag
+            .or_else(by_order)
+            .map(|s| s.channel)
+            .ok_or(DecodeError::LayoutMismatch)
     }
 
     fn adopt_layout(&mut self, layout: Layout, out_len: usize) -> Result<(), DecodeError> {
         let channels = layout.positions.len();
         if out_len < channels * FRAME_LENGTH {
-            return Err(DecodeError::OutputTooSmall { needed: channels * FRAME_LENGTH, given: out_len });
+            return Err(DecodeError::OutputTooSmall {
+                needed: channels * FRAME_LENGTH,
+                given: out_len,
+            });
         }
         self.channels = (0..channels).map(|_| ChannelState::new()).collect();
         self.layout = Some(layout);
@@ -371,7 +399,10 @@ impl AacDecoder {
         let dst: &mut [f32; FRAME_LENGTH] = out
             .get_mut(ch * FRAME_LENGTH..(ch + 1) * FRAME_LENGTH)
             .and_then(|s| s.try_into().ok())
-            .ok_or(DecodeError::OutputTooSmall { needed: (ch + 1) * FRAME_LENGTH, given })?;
+            .ok_or(DecodeError::OutputTooSmall {
+                needed: (ch + 1) * FRAME_LENGTH,
+                given,
+            })?;
         self.synth.run(ics, state, dst);
         Ok(())
     }
@@ -392,7 +423,8 @@ mod tests {
             let header = if h[1] & 1 == 1 { 7 } else { 9 };
             if config.is_none() {
                 config = Some(
-                    AudioSpecificConfig::from_adts(h[2] >> 6, (h[2] >> 2) & 15, ((h[2] & 1) << 2) | (h[3] >> 6)).unwrap(),
+                    AudioSpecificConfig::from_adts(h[2] >> 6, (h[2] >> 2) & 15, ((h[2] & 1) << 2) | (h[3] >> 6))
+                        .unwrap(),
                 );
             }
             frames.push(&data[pos + header..pos + len]);
@@ -428,7 +460,10 @@ mod tests {
         let mut dec = AacDecoder::new(&config).unwrap();
         let mut pcm = vec![0.0f32; FRAME_LENGTH];
         // id 2 (CCE)
-        assert_eq!(dec.decode(&[0x40, 0, 0, 0], &mut pcm), Err(DecodeError::Unsupported(Unsupported::CouplingChannel)));
+        assert_eq!(
+            dec.decode(&[0x40, 0, 0, 0], &mut pcm),
+            Err(DecodeError::Unsupported(Unsupported::CouplingChannel))
+        );
     }
 
     #[test]
@@ -448,7 +483,10 @@ mod tests {
         let au = w.finish();
         let info = dec.decode(&au, &mut pcm).unwrap();
         assert_eq!(info.sbr, SbrStatus::NotDecoded);
-        assert_eq!(dec.decode(&[0x00, 0x00, 0x00, 0x07], &mut pcm).unwrap().sbr, SbrStatus::Absent);
+        assert_eq!(
+            dec.decode(&[0x00, 0x00, 0x00, 0x07], &mut pcm).unwrap().sbr,
+            SbrStatus::Absent
+        );
     }
 
     #[test]
@@ -457,7 +495,10 @@ mod tests {
         let mut dec = AacDecoder::new(&config).unwrap();
         assert_eq!(dec.channels(), 0);
         let mut pcm = vec![0.0f32; 2 * FRAME_LENGTH];
-        assert_eq!(dec.decode(&[0x00, 0x00, 0x00, 0x07], &mut pcm), Err(DecodeError::MissingLayout));
+        assert_eq!(
+            dec.decode(&[0x00, 0x00, 0x00, 0x07], &mut pcm),
+            Err(DecodeError::MissingLayout)
+        );
         // PCE with one front CPE, then a silent CPE, then END.
         let mut w = crate::bits::BitWriter::new();
         w.write(5, 3);
@@ -481,6 +522,9 @@ mod tests {
         w.write(7, 3);
         let info = dec.decode(&w.finish(), &mut pcm).unwrap();
         assert_eq!(info.channels, 2);
-        assert_eq!(dec.channel_layout(), &[ChannelPosition::FrontLeft, ChannelPosition::FrontRight]);
+        assert_eq!(
+            dec.channel_layout(),
+            &[ChannelPosition::FrontLeft, ChannelPosition::FrontRight]
+        );
     }
 }

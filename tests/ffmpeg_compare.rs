@@ -18,8 +18,13 @@ fn check(name: &str, input: &[&str], enc: &[&str], tol: f32) {
     let theirs = ffmpeg_decode(&path, channels);
     let theirs = match_channels(&ours, &theirs, channels);
     let d = diff(&ours, &theirs);
-    eprintln!("{name}: channels {channels} len ours {} ffmpeg {} max abs {:e} snr {:.1} dB", d.len_a, d.len_b, d.max_abs, d.snr_db);
-    if std::env::var_os("RUAAC_EXPLORE").is_some() { return; }
+    eprintln!(
+        "{name}: channels {channels} len ours {} ffmpeg {} max abs {:e} snr {:.1} dB",
+        d.len_a, d.len_b, d.max_abs, d.snr_db
+    );
+    if std::env::var_os("RUAAC_EXPLORE").is_some() {
+        return;
+    }
     assert_eq!(d.len_a, d.len_b, "{name}: length differs");
     assert!(d.max_abs <= tol, "{name}: max abs diff {:e} above {tol:e}", d.max_abs);
 }
@@ -29,7 +34,9 @@ fn mono_sine_44100_no_pns() {
     check(
         "mono_sine_44100",
         &["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=2"],
-        &["-b:a", "96k", "-aac_pns", "0", "-aac_tns", "0", "-aac_is", "0", "-aac_ms", "0"],
+        &[
+            "-b:a", "96k", "-aac_pns", "0", "-aac_tns", "0", "-aac_is", "0", "-aac_ms", "0",
+        ],
         1e-5,
     );
 }
@@ -54,7 +61,9 @@ fn sweep(rate: u32, channels: u32, secs: u32) -> String {
 
 #[test]
 fn sample_rates_mono_and_stereo() {
-    for &rate in &[8000u32, 11025, 16000, 22050, 24000, 32000, 44100, 48000, 64000, 88200, 96000] {
+    for &rate in &[
+        8000u32, 11025, 16000, 22050, 24000, 32000, 44100, 48000, 64000, 88200, 96000,
+    ] {
         for &ch in &[1u32, 2] {
             let src = sweep(rate, ch, 3);
             let br = format!("{}k", 32 * ch * (rate / 8000).clamp(1, 6));
@@ -110,8 +119,13 @@ fn check_mp4(name: &str, input: &[&str], enc: &[&str], tol: f32) {
     let theirs = ffmpeg_decode_mp4_raw(&path);
     let theirs = match_channels(&ours, &theirs, channels);
     let d = diff(&ours, &theirs);
-    eprintln!("{name}: asc {asc:02x?} channels {channels} len ours {} ffmpeg {} max abs {:e} snr {:.1} dB", d.len_a, d.len_b, d.max_abs, d.snr_db);
-    if std::env::var_os("RUAAC_EXPLORE").is_some() { return; }
+    eprintln!(
+        "{name}: asc {asc:02x?} channels {channels} len ours {} ffmpeg {} max abs {:e} snr {:.1} dB",
+        d.len_a, d.len_b, d.max_abs, d.snr_db
+    );
+    if std::env::var_os("RUAAC_EXPLORE").is_some() {
+        return;
+    }
     assert_eq!(d.len_a, d.len_b, "{name}: length differs");
     assert!(d.max_abs <= tol, "{name}: max abs diff {:e} above {tol:e}", d.max_abs);
 }
@@ -132,16 +146,28 @@ fn mp4_stereo_and_surround() {
 fn real_audio() -> Vec<std::path::PathBuf> {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../audio_samples_qoe/visqol/testdata/conformance_testdata_subset");
-    let mut files: Vec<_> = ["castanets48_stereo", "glock48_stereo", "guitar48_stereo", "harpsichord48_stereo",
-        "moonlight48_stereo", "sopr48_stereo", "steely48_stereo", "contrabassoon48_stereo", "ravel48_stereo"]
-        .iter()
-        .map(|n| dir.join(format!("{n}.wav")))
-        .filter(|p| p.exists())
-        .collect();
-    let speech = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../audio_samples_qoe/visqol/testdata/clean_speech");
+    let mut files: Vec<_> = [
+        "castanets48_stereo",
+        "glock48_stereo",
+        "guitar48_stereo",
+        "harpsichord48_stereo",
+        "moonlight48_stereo",
+        "sopr48_stereo",
+        "steely48_stereo",
+        "contrabassoon48_stereo",
+        "ravel48_stereo",
+    ]
+    .iter()
+    .map(|n| dir.join(format!("{n}.wav")))
+    .filter(|p| p.exists())
+    .collect();
+    let speech =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../audio_samples_qoe/visqol/testdata/clean_speech");
     if let Ok(rd) = std::fs::read_dir(speech) {
-        let mut v: Vec<_> = rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|e| e == "wav")).collect();
+        let mut v: Vec<_> = rd
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|e| e == "wav"))
+            .collect();
         v.sort();
         files.extend(v.into_iter().take(2));
     }
@@ -184,8 +210,13 @@ fn check_pns(name: &str, input: &[&str], enc: &[&str], min_snr: f64) {
     let e_ours: f64 = ours.iter().map(|&v| (v as f64).powi(2)).sum();
     let e_theirs: f64 = theirs.iter().map(|&v| (v as f64).powi(2)).sum();
     let energy_db = 10.0 * (e_ours / e_theirs).log10();
-    eprintln!("{name}: snr {:.1} dB, energy ratio {energy_db:.3} dB, max abs {:e}", d.snr_db, d.max_abs);
-    if std::env::var_os("RUAAC_EXPLORE").is_some() { return; }
+    eprintln!(
+        "{name}: snr {:.1} dB, energy ratio {energy_db:.3} dB, max abs {:e}",
+        d.snr_db, d.max_abs
+    );
+    if std::env::var_os("RUAAC_EXPLORE").is_some() {
+        return;
+    }
     assert_eq!(d.len_a, d.len_b);
     assert!(d.snr_db >= min_snr, "{name}: snr {:.1} dB below {min_snr}", d.snr_db);
     assert!(energy_db.abs() < 0.1, "{name}: energy differs by {energy_db:.3} dB");
@@ -196,8 +227,18 @@ fn pns_streams() {
     for path in real_audio() {
         let stem = path.file_stem().unwrap().to_str().unwrap().to_string();
         for br in ["32k", "64k"] {
-            check_pns(&format!("real_{stem}_{br}_pns"), &["-i", path.to_str().unwrap()], &["-b:a", br], 100.0);
+            check_pns(
+                &format!("real_{stem}_{br}_pns"),
+                &["-i", path.to_str().unwrap()],
+                &["-b:a", br],
+                100.0,
+            );
         }
     }
-    check_pns("noise_pns", &["-f", "lavfi", "-i", "anoisesrc=d=3:c=pink:r=44100:a=0.3"], &["-b:a", "48k", "-ac", "2"], 100.0);
+    check_pns(
+        "noise_pns",
+        &["-f", "lavfi", "-i", "anoisesrc=d=3:c=pink:r=44100:a=0.3"],
+        &["-b:a", "48k", "-ac", "2"],
+        100.0,
+    );
 }

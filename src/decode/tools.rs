@@ -138,7 +138,12 @@ fn sqrt(x: f32) -> f32 {
 /// Fills the noise bands of one channel. For the right channel of a pair, `left` holds the left
 /// channel and the generator states saved for its noise bands: where both channels are noise and
 /// the M/S mask is set, the right channel reuses the left channel's noise (correlated noise).
-pub(crate) fn pns(ics: &mut Ics, noise: &mut Noise, saved: &mut [u32; super::ics::BANDS], pair: Option<(&Ics, &MsMask)>) {
+pub(crate) fn pns(
+    ics: &mut Ics,
+    noise: &mut Noise,
+    saved: &mut [u32; super::ics::BANDS],
+    pair: Option<(&Ics, &MsMask)>,
+) {
     let info = ics.info;
     let mut window = 0usize;
     for g in 0..info.num_groups {
@@ -152,7 +157,9 @@ pub(crate) fn pns(ics: &mut Ics, noise: &mut Noise, saved: &mut [u32; super::ics
             let (start, end) = info.band(sfb);
             let correlated = pair.is_some_and(|(l, ms)| ms.used(i) && l.band_type.get(i).copied() == Some(NOISE_HCB));
             let mut generator = if correlated {
-                Noise { state: saved.get(i).copied().unwrap_or(Noise::SEED) }
+                Noise {
+                    state: saved.get(i).copied().unwrap_or(Noise::SEED),
+                }
             } else {
                 if let Some(s) = saved.get_mut(i) {
                     *s = noise.state;

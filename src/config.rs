@@ -87,15 +87,19 @@ pub(crate) struct Layout {
 
 impl Layout {
     fn push(&mut self, kind: ElementKind, tag: Option<u8>, positions: &[ChannelPosition]) {
-        self.slots.push(Slot { kind, tag, channel: self.positions.len() });
+        self.slots.push(Slot {
+            kind,
+            tag,
+            channel: self.positions.len(),
+        });
         self.positions.extend_from_slice(positions);
     }
 
     /// The layout of channel configuration `config` (Table 1.19), or `None` for configuration 0.
     fn for_configuration(config: u8) -> Result<Option<Self>, ConfigError> {
         use ChannelPosition::{
-            BackCenter, BackLeft, BackRight, FrontCenter, FrontLeft, FrontLeftOfCenter, FrontRight,
-            FrontRightOfCenter, SideLeft, SideRight, TopFrontLeft, TopFrontRight,
+            BackCenter, BackLeft, BackRight, FrontCenter, FrontLeft, FrontLeftOfCenter, FrontRight, FrontRightOfCenter,
+            SideLeft, SideRight, TopFrontLeft, TopFrontRight,
         };
         use ElementKind::{Cpe, Sce};
         let mut l = Layout::default();
@@ -251,7 +255,12 @@ impl ProgramConfig {
         if layout.positions.is_empty() || layout.positions.len() > MAX_CHANNELS {
             return Err(ConfigError::InvalidChannels);
         }
-        Ok(Self { element_instance_tag, object_type, sampling_frequency_index, layout })
+        Ok(Self {
+            element_instance_tag,
+            object_type,
+            sampling_frequency_index,
+            layout,
+        })
     }
 }
 
@@ -338,7 +347,10 @@ impl AudioSpecificConfig {
         let mut sbr = SbrSignal::NotSignalled;
         if aot == AOT_SBR || aot == AOT_PS {
             let (_, ext_rate) = read_sampling_frequency(br)?;
-            sbr = SbrSignal::Present { sample_rate: ext_rate, ps: aot == AOT_PS };
+            sbr = SbrSignal::Present {
+                sample_rate: ext_rate,
+                ps: aot == AOT_PS,
+            };
             aot = read_object_type(br);
         }
         if br.overrun() {
@@ -383,7 +395,10 @@ impl AudioSpecificConfig {
                         br.skip(11);
                         ps = br.bit();
                     }
-                    sbr = SbrSignal::Present { sample_rate: ext_rate, ps };
+                    sbr = SbrSignal::Present {
+                        sample_rate: ext_rate,
+                        ps,
+                    };
                 } else {
                     sbr = SbrSignal::Absent;
                 }
@@ -442,13 +457,18 @@ impl AudioSpecificConfig {
     /// assert_eq!(config.sample_rate(), 44100);
     /// # Ok(()) }
     /// ```
-    pub fn from_adts(profile: u8, sampling_frequency_index: u8, channel_configuration: u8) -> Result<Self, ConfigError> {
+    pub fn from_adts(
+        profile: u8,
+        sampling_frequency_index: u8,
+        channel_configuration: u8,
+    ) -> Result<Self, ConfigError> {
         let aot = profile.saturating_add(1);
         if aot != AOT_LC {
             return Err(Unsupported::ObjectType(aot).into());
         }
-        let sample_rate =
-            *SAMPLE_RATES.get(usize::from(sampling_frequency_index)).ok_or(ConfigError::InvalidSampleRate)?;
+        let sample_rate = *SAMPLE_RATES
+            .get(usize::from(sampling_frequency_index))
+            .ok_or(ConfigError::InvalidSampleRate)?;
         if channel_configuration > 7 {
             return Err(Unsupported::ChannelConfiguration(channel_configuration).into());
         }
@@ -474,7 +494,10 @@ impl AudioSpecificConfig {
     /// [`ConfigError::InvalidChannels`] for configuration 0, and [`ConfigError::Unsupported`] for
     /// configuration 13 or a reserved one.
     pub fn lc(sample_rate: u32, channel_configuration: u8) -> Result<Self, ConfigError> {
-        let index = SAMPLE_RATES.iter().position(|&r| r == sample_rate).ok_or(ConfigError::InvalidSampleRate)?;
+        let index = SAMPLE_RATES
+            .iter()
+            .position(|&r| r == sample_rate)
+            .ok_or(ConfigError::InvalidSampleRate)?;
         let layout = Layout::for_configuration(channel_configuration)?.ok_or(ConfigError::InvalidChannels)?;
         Ok(Self {
             signalled_object_type: AOT_LC,
@@ -602,7 +625,9 @@ fn read_sampling_frequency(br: &mut BitReader<'_>) -> Result<(Option<u8>, u32), 
         }
         return Ok((None, rate));
     }
-    let rate = *SAMPLE_RATES.get(usize::from(index)).ok_or(ConfigError::InvalidSampleRate)?;
+    let rate = *SAMPLE_RATES
+        .get(usize::from(index))
+        .ok_or(ConfigError::InvalidSampleRate)?;
     Ok((Some(index), rate))
 }
 
@@ -653,7 +678,10 @@ mod tests {
         assert_eq!(c.sample_rate(), 44100);
         assert_eq!(c.sampling_frequency_index(), Some(4));
         assert_eq!(c.channels(), 2);
-        assert_eq!(c.channel_layout(), &[ChannelPosition::FrontLeft, ChannelPosition::FrontRight]);
+        assert_eq!(
+            c.channel_layout(),
+            &[ChannelPosition::FrontLeft, ChannelPosition::FrontRight]
+        );
         assert_eq!(c.sbr(), SbrSignal::NotSignalled);
         assert_eq!(c.to_bytes(), vec![0x12, 0x10]);
     }
@@ -670,7 +698,13 @@ mod tests {
         w.write(0, 3);
         let c = AudioSpecificConfig::parse(&w.finish()).unwrap();
         assert_eq!(c.sample_rate(), 24000);
-        assert_eq!(c.sbr(), SbrSignal::Present { sample_rate: 48000, ps: false });
+        assert_eq!(
+            c.sbr(),
+            SbrSignal::Present {
+                sample_rate: 48000,
+                ps: false
+            }
+        );
         assert_eq!(c.object_type(), 5);
         assert_eq!(AudioSpecificConfig::parse(&c.to_bytes()).unwrap(), c);
     }
@@ -689,7 +723,13 @@ mod tests {
         w.write(0x548, 11);
         w.write(1, 1);
         let c = AudioSpecificConfig::parse(&w.finish()).unwrap();
-        assert_eq!(c.sbr(), SbrSignal::Present { sample_rate: 48000, ps: true });
+        assert_eq!(
+            c.sbr(),
+            SbrSignal::Present {
+                sample_rate: 48000,
+                ps: true
+            }
+        );
         assert_eq!(c.object_type(), 2);
     }
 
@@ -731,7 +771,10 @@ mod tests {
             Err(ConfigError::Unsupported(Unsupported::FrameLength960))
         );
         // Sampling index 13 is reserved.
-        assert_eq!(AudioSpecificConfig::parse(&[0x16, 0x90]), Err(ConfigError::InvalidSampleRate));
+        assert_eq!(
+            AudioSpecificConfig::parse(&[0x16, 0x90]),
+            Err(ConfigError::InvalidSampleRate)
+        );
         // Channel configuration 13.
         assert_eq!(
             AudioSpecificConfig::parse(&[0x12, 0x68]),
@@ -770,7 +813,10 @@ mod tests {
         let bytes = w.finish();
         let c = AudioSpecificConfig::parse(&bytes).unwrap();
         use ChannelPosition::*;
-        assert_eq!(c.channel_layout(), &[FrontCenter, FrontLeft, FrontRight, BackLeft, BackRight, Lfe]);
+        assert_eq!(
+            c.channel_layout(),
+            &[FrontCenter, FrontLeft, FrontRight, BackLeft, BackRight, Lfe]
+        );
         assert_eq!(c.to_bytes(), bytes);
     }
 

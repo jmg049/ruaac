@@ -8,8 +8,8 @@
 //!
 //! Table entry layout (`u32`):
 //! - leaf: `length << 16 | value`, with `length >= 1` (the total code length);
-//! - link: `1 << 31 | sub_bits << 16 | offset`, where `offset` indexes the start of the second-level
-//!   table in the same array and `sub_bits` is its index width.
+//! - link: `1 << 31 | sub_bits << 16 | offset`, where `offset` indexes the start of the second-level table in the same
+//!   array and `sub_bits` is its index width.
 
 use crate::bits::BitReader;
 use crate::tables::huffman_data as data;
@@ -156,8 +156,9 @@ codebook!(T10, BOOK10, data::SPECTRAL_10);
 codebook!(T11, BOOK11, data::SPECTRAL_11);
 
 /// The spectral codebooks, indexed by codebook number minus one.
-pub(crate) static SPECTRAL: [&Codebook; 11] =
-    [&BOOK1, &BOOK2, &BOOK3, &BOOK4, &BOOK5, &BOOK6, &BOOK7, &BOOK8, &BOOK9, &BOOK10, &BOOK11];
+pub(crate) static SPECTRAL: [&Codebook; 11] = [
+    &BOOK1, &BOOK2, &BOOK3, &BOOK4, &BOOK5, &BOOK6, &BOOK7, &BOOK8, &BOOK9, &BOOK10, &BOOK11,
+];
 
 #[cfg(test)]
 mod tests {

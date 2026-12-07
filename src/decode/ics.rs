@@ -115,7 +115,9 @@ impl IcsInfo {
             }
         }
         if info.max_sfb > info.swb.len() - 1 {
-            return Err(DecodeError::Malformed("max_sfb exceeds the number of scalefactor bands"));
+            return Err(DecodeError::Malformed(
+                "max_sfb exceeds the number of scalefactor bands",
+            ));
         }
         Ok(info)
     }
@@ -293,7 +295,10 @@ impl Ics {
             Some(&k) if start_sfb < self.info.swb.len() - 1 => usize::from(k),
             _ => return Err(DecodeError::Malformed("pulse_start_sfb out of range")),
         };
-        let mut p = Pulse { count, ..Pulse::default() };
+        let mut p = Pulse {
+            count,
+            ..Pulse::default()
+        };
         for i in 0..count {
             k += br.read(5) as usize;
             if k >= 1024 {
@@ -310,8 +315,11 @@ impl Ics {
     fn read_tns(&mut self, br: &mut BitReader<'_>) -> Result<(), DecodeError> {
         let short = self.info.is_short();
         let windows = if short { 8 } else { 1 };
-        let (filt_bits, len_bits, order_bits, max_order) =
-            if short { (1, 4, 3, TNS_MAX_ORDER_SHORT) } else { (2, 6, 5, TNS_MAX_ORDER_LONG) };
+        let (filt_bits, len_bits, order_bits, max_order) = if short {
+            (1, 4, 3, TNS_MAX_ORDER_SHORT)
+        } else {
+            (2, 6, 5, TNS_MAX_ORDER_LONG)
+        };
         for w in 0..windows {
             let n_filt = br.read(filt_bits) as u8;
             if let Some(n) = self.tns.n_filt.get_mut(w) {
@@ -321,7 +329,9 @@ impl Ics {
                 continue;
             }
             let res4 = br.bit();
-            let Some(filters) = self.tns.filt.get_mut(w) else { continue };
+            let Some(filters) = self.tns.filt.get_mut(w) else {
+                continue;
+            };
             for f in filters.iter_mut().take(usize::from(n_filt)) {
                 f.length = br.read(len_bits) as u8;
                 let order = br.read(order_bits) as usize;
@@ -380,7 +390,9 @@ impl Ics {
                 let Some(q) = q.get_mut(..end - start) else { continue };
                 for w in window..window + glen {
                     let base = w * 128;
-                    let Some(dst) = self.coef.get_mut(base + start..base + end) else { continue };
+                    let Some(dst) = self.coef.get_mut(base + start..base + end) else {
+                        continue;
+                    };
                     let Some(p) = pulse else {
                         // Common case: decode and dequantise in one pass.
                         decode_band(br, cb, dst, |v| dequantise(v, gain))?;
@@ -506,7 +518,10 @@ fn decode_band<T: Copy>(
     match cb {
         1 | 2 => {
             for t in dst.chunks_exact_mut(4) {
-                let v = UNPACK_SIGNED4.get(book.decode(br) as usize).copied().unwrap_or_default();
+                let v = UNPACK_SIGNED4
+                    .get(book.decode(br) as usize)
+                    .copied()
+                    .unwrap_or_default();
                 for (d, x) in t.iter_mut().zip(v) {
                     *d = out(i32::from(x));
                 }
@@ -514,7 +529,10 @@ fn decode_band<T: Copy>(
         },
         3 | 4 => {
             for t in dst.chunks_exact_mut(4) {
-                let v = UNPACK_UNSIGNED4.get(book.decode(br) as usize).copied().unwrap_or_default();
+                let v = UNPACK_UNSIGNED4
+                    .get(book.decode(br) as usize)
+                    .copied()
+                    .unwrap_or_default();
                 for (d, x) in t.iter_mut().zip(v) {
                     let x = i32::from(x);
                     *d = out(if x != 0 && br.bit() { -x } else { x });
@@ -523,7 +541,10 @@ fn decode_band<T: Copy>(
         },
         5 | 6 => {
             for t in dst.chunks_exact_mut(2) {
-                let v = UNPACK_SIGNED9.get(book.decode(br) as usize).copied().unwrap_or_default();
+                let v = UNPACK_SIGNED9
+                    .get(book.decode(br) as usize)
+                    .copied()
+                    .unwrap_or_default();
                 pair(t, i32::from(v[0]), i32::from(v[1]));
             }
         },

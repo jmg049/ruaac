@@ -18,7 +18,10 @@ pub(crate) struct ChannelState {
 
 impl ChannelState {
     pub(crate) fn new() -> Self {
-        Self { overlap: [0.0; 1024], prev_shape: WindowShape::Sine }
+        Self {
+            overlap: [0.0; 1024],
+            prev_shape: WindowShape::Sine,
+        }
     }
 
     pub(crate) fn reset(&mut self) {
@@ -36,7 +39,11 @@ pub(crate) struct Synth {
 
 impl Synth {
     pub(crate) fn new() -> Self {
-        Self { imdct: Imdct::new(), time: [0.0; 2048], short: [0.0; 256] }
+        Self {
+            imdct: Imdct::new(),
+            time: [0.0; 2048],
+            short: [0.0; 256],
+        }
     }
 
     /// Synthesises one frame of one channel into `out` and updates `state`.
@@ -94,7 +101,13 @@ impl Synth {
 /// the four quarters; see `mdct::expand`). `rise` is the previous frame's window half, `fall` the
 /// current one's (applied reversed).
 #[allow(clippy::indexing_slicing)] // fixed halves of fixed-size arrays.
-fn only_long(u: &[f32; 1024], rise: &[f32; 1024], fall: &[f32; 1024], out: &mut [f32; 1024], overlap: &mut [f32; 1024]) {
+fn only_long(
+    u: &[f32; 1024],
+    rise: &[f32; 1024],
+    fall: &[f32; 1024],
+    out: &mut [f32; 1024],
+    overlap: &mut [f32; 1024],
+) {
     let (u_lo, u_hi) = u.split_at(512);
     let (out_a, out_b) = out.split_at_mut(512);
     let (ov_a, ov_b) = overlap.split_at_mut(512);

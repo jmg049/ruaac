@@ -24,7 +24,7 @@ no dependencies.
   (in this workspace, `audio_samples_io`).
 - Untrusted input never panics. Every length, band limit, codebook number, escape, pulse position
   and filter order is checked once while parsing; the dequantiser, TNS filter and IMDCT then run
-  without checks. `unsafe` is limited to four proven sites ([`docs/unsafe.md`](docs/unsafe.md)),
+  without checks. `unsafe` is limited to a few proven sites ([`docs/unsafe.md`](docs/unsafe.md)),
   all exercised under Miri. Fuzz targets cover config parsing and access-unit decoding.
 - Needs Rust 1.85 or newer.
 

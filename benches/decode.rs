@@ -21,7 +21,12 @@ use ruaac::{AacDecoder, AudioSpecificConfig};
 type BoxError = Box<dyn std::error::Error>;
 
 fn ffmpeg_ok() -> bool {
-    Command::new("ffmpeg").arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+    Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 /// Builds (once) the ten-minute test file and returns its path.
@@ -40,9 +45,17 @@ fn input_file() -> Result<PathBuf, BoxError> {
     if real.exists() {
         cmd.args(["-stream_loop", "-1", "-i"]).arg(&real);
     } else {
-        cmd.args(["-f", "lavfi", "-i", "aevalsrc=0.3*sin(2*PI*t*(200+20*t))|0.3*sin(2*PI*t*(300+10*t)):s=44100"]);
+        cmd.args([
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.3*sin(2*PI*t*(200+20*t))|0.3*sin(2*PI*t*(300+10*t)):s=44100",
+        ]);
     }
-    cmd.args(["-t", "600", "-ar", "44100", "-ac", "2", "-c:a", "aac", "-b:a", "128k", "-f", "adts"]).arg(&tmp);
+    cmd.args([
+        "-t", "600", "-ar", "44100", "-ac", "2", "-c:a", "aac", "-b:a", "128k", "-f", "adts",
+    ])
+    .arg(&tmp);
     let status = cmd.status()?;
     if !status.success() {
         return Err("ffmpeg could not encode the bench input".into());
@@ -61,7 +74,11 @@ fn access_units(data: &[u8]) -> Result<(AudioSpecificConfig, Vec<&[u8]>), BoxErr
         let len = (usize::from(h[3] & 3) << 11) | (usize::from(h[4]) << 3) | (usize::from(h[5]) >> 5);
         let header = if h[1] & 1 == 1 { 7 } else { 9 };
         if config.is_none() {
-            config = Some(AudioSpecificConfig::from_adts(h[2] >> 6, (h[2] >> 2) & 15, ((h[2] & 1) << 2) | (h[3] >> 6))?);
+            config = Some(AudioSpecificConfig::from_adts(
+                h[2] >> 6,
+                (h[2] >> 2) & 15,
+                ((h[2] & 1) << 2) | (h[3] >> 6),
+            )?);
         }
         aus.push(data.get(pos + header..pos + len).ok_or("truncated ADTS frame")?);
         pos += len;
@@ -81,7 +98,11 @@ fn run_ffmpeg(path: &Path, threads: Option<&str>) -> Result<(), BoxError> {
         .args(["-f", "f32le", "-c:a", "pcm_f32le", "-"])
         .stdout(Stdio::null())
         .status()?;
-    if status.success() { Ok(()) } else { Err("ffmpeg failed".into()) }
+    if status.success() {
+        Ok(())
+    } else {
+        Err("ffmpeg failed".into())
+    }
 }
 
 fn setup() -> Result<(PathBuf, Vec<u8>), BoxError> {
