@@ -115,3 +115,4 @@ jobs:
       - run: cargo install cargo-fuzz --locked
       - run: cargo +nightly fuzz run config -- -max_total_time=60
       - run: cargo +nightly fuzz run decode -- -max_total_time=60 -max_len=8192
+      - run: cargo +nightly fuzz run encode -- -max_total_time=60 -max_len=65536

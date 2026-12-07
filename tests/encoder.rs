@@ -227,3 +227,16 @@ fn multichannel_and_quality_round_trip() {
         }
     }
 }
+
+/// Regression (fuzz finding): one huge sample in quality mode made an access unit larger than
+/// the 6144 bits per channel the decoder buffer allows.
+#[test]
+fn huge_sample_in_quality_mode_fits_the_decoder_buffer() {
+    let pcm = [f32::from_bits(0xCFFF_FFFF)];
+    let (config, aus, _) = ruaac_encode(&pcm, 1, 1, &EncoderOptions::new(16000, 1).quality(8));
+    for au in &aus {
+        assert!(au.len() * 8 <= 6144, "{} bits", au.len() * 8);
+    }
+    let (_, out) = ruaac_decode_aus(&config.to_bytes(), &aus);
+    assert!(out.iter().all(|v| v.is_finite()));
+}

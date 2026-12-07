@@ -33,6 +33,9 @@ use crate::window::WindowSequence;
 /// (`iTunSMPB`, or the media time of an MP4 edit list).
 pub const ENCODER_DELAY: usize = 1024;
 
+/// Input samples are clamped to `[-INPUT_LIMIT, INPUT_LIMIT]` (+18 dB over full scale).
+const INPUT_LIMIT: f32 = 8.0;
+
 /// Most bits one channel may spend in an access unit (the decoder input buffer of ISO/IEC 14496-3).
 const MAX_BITS_PER_CHANNEL: u32 = 6144;
 
@@ -397,7 +400,12 @@ impl AacEncoder {
             tail.fill(0.0);
             if let Some(src) = pcm.get(c * n..(c + 1) * n) {
                 for (d, &s) in tail.iter_mut().zip(src) {
-                    *d = s;
+                    // Out-of-range input is clamped so every frame stays encodable; NaN becomes 0.
+                    *d = if s.is_nan() {
+                        0.0
+                    } else {
+                        s.clamp(-INPUT_LIMIT, INPUT_LIMIT)
+                    };
                 }
             }
         }
@@ -733,7 +741,8 @@ impl AacEncoder {
 
     /// Bits available for this access unit.
     fn frame_budget(&self) -> u32 {
-        let max_bits = MAX_BITS_PER_CHANNEL * self.channels.len() as u32;
+        // Leave room for byte alignment.
+        let max_bits = MAX_BITS_PER_CHANNEL * self.channels.len() as u32 - 8;
         match self.rate {
             RateControl::Quality(_) => max_bits,
             RateControl::Bitrate(_) => {
@@ -758,6 +767,7 @@ impl AacEncoder {
             while self.frame_bits(offset) > budget && offset < 160 {
                 offset += 4;
             }
+            self.fit(offset, budget);
             return offset;
         }
         // Smallest offset (finest quantisation) that fits: bracket it by steps growing from the
@@ -806,18 +816,25 @@ impl AacEncoder {
         }
         // Leave every channel quantised at the chosen offset (the search's last evaluation may
         // have been another one).
-        if self.frame_bits(hi) > budget {
-            // Even the coarsest offset does not fit: drop the upper bands until it does.
-            let mut cut = 0;
-            while self.frame_bits(hi) > budget && cut < 60 {
-                cut += 1;
-                for state in &mut self.channels {
-                    let f = &mut state.frame;
-                    f.max_sfb = f.max_sfb.saturating_sub(1).max(1);
-                }
+        self.fit(hi, budget);
+        hi
+    }
+
+    /// Quantises at `offset` and, if the frame still exceeds `budget`, drops upper bands until it
+    /// fits (as a last resort down to an empty frame).
+    fn fit(&mut self, offset: i32, budget: u32) {
+        let mut cut = 0;
+        while self.frame_bits(offset) > budget && cut < 64 {
+            cut += 1;
+            for state in &mut self.channels {
+                let f = &mut state.frame;
+                f.max_sfb = if cut == 64 {
+                    0
+                } else {
+                    f.max_sfb.saturating_sub(1).max(1)
+                };
             }
         }
-        hi
     }
 
     /// Quantises every channel with `offset` and returns the exact size of the access unit in
