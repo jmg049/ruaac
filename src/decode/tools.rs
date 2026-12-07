@@ -240,24 +240,35 @@ pub(crate) fn lpc_from_reflection(k: &[f32; 12], order: usize) -> [f32; 12] {
 
 /// All-pole filter `y[n] = x[n] - sum_{i=1..order} a[i] y[n-i]`, in place, upward or downward.
 /// `order <= 12`.
+///
+/// The terms of `y[n-2]` and older are summed first, oldest first, and `a[1] y[n-1]` is subtracted
+/// last, so the dependency from one output to the next is one multiply and one subtraction rather
+/// than a chain through every term.
 #[inline]
-#[allow(clippy::indexing_slicing)] // `order.min(12) <= 12 = a.len()`, and `state` has 12 entries.
 fn all_pole(x: &mut [f32], a: &[f32; 12], order: usize, downward: bool) {
-    let mut state = [0.0f32; 12];
-    let a = &a[..order.min(12)];
-    let mut step = |v: &mut f32| {
-        let mut y = *v;
-        for (ai, s) in a.iter().zip(state.iter()) {
-            y -= ai * s;
-        }
-        state.copy_within(0..11, 1);
-        state[0] = y;
-        *v = y;
-    };
     if downward {
-        x.iter_mut().rev().for_each(&mut step);
-    } else {
-        x.iter_mut().for_each(&mut step);
+        x.reverse();
+    }
+    let a = a.get(..order.min(12)).unwrap_or(&[]);
+    let (a1, rest) = a.split_first().unwrap_or((&0.0, &[]));
+    for n in 0..x.len() {
+        let (prev, cur) = x.split_at_mut(n);
+        let Some(c) = cur.first_mut() else { break };
+        // `prev[n - k..]` holds y[n-k..n] (k = available history, at most the order).
+        let k = a.len().min(n);
+        let hist = prev.get(n - k..).unwrap_or(&[]);
+        let Some((&y1, older)) = hist.split_last() else {
+            continue;
+        };
+        let mut acc = 0.0f32;
+        // older[j] = y[n-k+j] pairs with a[k-j], i.e. `rest[k-2-j]`.
+        for (&y, &ai) in older.iter().zip(rest.get(..k - 1).unwrap_or(&[]).iter().rev()) {
+            acc += ai * y;
+        }
+        *c = (*c - acc) - a1 * y1;
+    }
+    if downward {
+        x.reverse();
     }
 }
 
@@ -270,6 +281,37 @@ mod tests {
         for &x in &[1.0f32, 2.0, 1e-30, 3.5e30, 12345.678, 0.25] {
             let r = sqrt(x);
             assert!((r as f64 - (x as f64).sqrt()).abs() <= (x as f64).sqrt() * 2e-7, "{x}");
+        }
+    }
+
+    /// The filter against the textbook recursion in f64, both directions, every order.
+    #[test]
+    fn all_pole_matches_the_recursion() {
+        let a = [
+            0.9f32, -0.5, 0.3, -0.2, 0.1, 0.05, -0.04, 0.03, -0.02, 0.01, 0.005, -0.002,
+        ];
+        for order in 0..=12 {
+            for downward in [false, true] {
+                let input: Vec<f32> = (0..40).map(|i| ((i * 7919) % 31) as f32 - 15.0).collect();
+                let mut x = input.clone();
+                all_pole(&mut x, &a, order, downward);
+                let mut want = vec![0.0f64; input.len()];
+                let idx: Vec<usize> = if downward {
+                    (0..40).rev().collect()
+                } else {
+                    (0..40).collect()
+                };
+                for (m, &n) in idx.iter().enumerate() {
+                    let mut y = input[n] as f64;
+                    for i in 1..=order.min(m) {
+                        y -= a[i - 1] as f64 * want[idx[m - i]];
+                    }
+                    want[n] = y;
+                }
+                for (g, w) in x.iter().zip(&want) {
+                    assert!((*g as f64 - w).abs() <= 1e-4 * w.abs().max(1.0), "order {order}");
+                }
+            }
         }
     }
 

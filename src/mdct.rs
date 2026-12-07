@@ -527,4 +527,74 @@ mod timing {
         }
         std::eprintln!("long imdct x{n}: {:?}", t.elapsed());
     }
+
+    /// The DCT-IV kernels side by side, interleaved over several rounds.
+    /// `cargo test --release --lib timing -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    #[cfg(target_arch = "x86_64")]
+    #[allow(unsafe_code)]
+    fn dct4_kernels_timing() {
+        let x = [0.01f32; 1024];
+        let tables: [&[f32]; 4] = [&ROT_LONG_RE, &ROT_LONG_IM, &POST_LONG_RE, &POST_LONG_IM];
+        let (mut re, mut im, mut u) = ([0.0; 512], [0.0; 512], [0.0; 1024]);
+        let n = 51_682;
+        let mut times = [Vec::new(), Vec::new(), Vec::new()];
+        for _ in 0..7 {
+            let t = std::time::Instant::now();
+            for _ in 0..n {
+                dct4_body::<1024, 512>(
+                    core::hint::black_box(&x),
+                    &mut re,
+                    &mut im,
+                    &mut u,
+                    &tables,
+                    &BITREV_512,
+                    1.0,
+                );
+            }
+            times[0].push(t.elapsed().as_secs_f64() * 1e3);
+            let t = std::time::Instant::now();
+            for _ in 0..n {
+                // SAFETY: test machine with AVX.
+                unsafe {
+                    dct4_avx::<1024, 512>(
+                        core::hint::black_box(&x),
+                        &mut re,
+                        &mut im,
+                        &mut u,
+                        &tables,
+                        &BITREV_512,
+                        1.0,
+                    )
+                };
+            }
+            times[1].push(t.elapsed().as_secs_f64() * 1e3);
+            let t = std::time::Instant::now();
+            for _ in 0..n {
+                // SAFETY: test machine with AVX2 and FMA.
+                unsafe {
+                    crate::mdct_avx2::dct4::<1024, 512>(
+                        core::hint::black_box(&x),
+                        &mut re,
+                        &mut im,
+                        &mut u,
+                        &tables,
+                        &BITREV_64,
+                        1.0,
+                    )
+                };
+            }
+            times[2].push(t.elapsed().as_secs_f64() * 1e3);
+        }
+        for (name, mut v) in ["baseline", "avx", "avx2+fma"].into_iter().zip(times) {
+            v.sort_by(f64::total_cmp);
+            std::eprintln!(
+                "{name:10} x{n}: median {:.2} ms, min {:.2}, max {:.2}",
+                v[3],
+                v[0],
+                v[6]
+            );
+        }
+    }
 }

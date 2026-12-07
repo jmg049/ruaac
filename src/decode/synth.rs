@@ -53,7 +53,7 @@ impl Synth {
         let cur = info.shape;
         if info.seq == WindowSequence::OnlyLong {
             let u = self.imdct.long_dct4(&ics.coef, OUTPUT_SCALE);
-            only_long(u, prev.long(), cur.long(), out, &mut state.overlap);
+            only_long_dispatch(u, prev.long(), cur.long(), out, &mut state.overlap);
             state.prev_shape = cur;
             return;
         }
@@ -96,11 +96,49 @@ impl Synth {
     }
 }
 
+/// [`only_long`] compiled for AVX2 where the CPU has it (the same code; the reversed reads become
+/// lane permutes and the loops run eight wide).
+#[inline(always)]
+fn only_long_dispatch(
+    u: &[f32; 1024],
+    rise: &[f32; 1024],
+    fall: &[f32; 1024],
+    out: &mut [f32; 1024],
+    overlap: &mut [f32; 1024],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::cpu::has_avx2_fma() {
+        // SAFETY: `has_avx2_fma` checked with CPUID and XGETBV that the CPU and the OS support AVX2,
+        // the only requirement of `only_long_avx2`.
+        #[allow(unsafe_code)]
+        unsafe {
+            only_long_avx2(u, rise, fall, out, overlap)
+        };
+        return;
+    }
+    only_long(u, rise, fall, out, overlap);
+}
+
+/// [`only_long`] compiled with AVX2 enabled (no FMA: the results equal the baseline's).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(unsafe_code)]
+unsafe fn only_long_avx2(
+    u: &[f32; 1024],
+    rise: &[f32; 1024],
+    fall: &[f32; 1024],
+    out: &mut [f32; 1024],
+    overlap: &mut [f32; 1024],
+) {
+    only_long(u, rise, fall, out, overlap);
+}
+
 /// Windowing and overlap-add of an `ONLY_LONG_SEQUENCE` frame, straight from the DCT-IV output
 /// `u` (the IMDCT samples are `y[n] = u[512 + n]`, `-u[1535 - n]`, `-u[511 - m]`, `-u[m - 512]` for
 /// the four quarters; see `mdct::expand`). `rise` is the previous frame's window half, `fall` the
 /// current one's (applied reversed).
 #[allow(clippy::indexing_slicing)] // fixed halves of fixed-size arrays.
+#[inline(always)]
 fn only_long(
     u: &[f32; 1024],
     rise: &[f32; 1024],
