@@ -1,18 +1,12 @@
 //! Fixed-size IMDCT for N = 2048 and N = 256 (ISO/IEC 14496-3 4.6.11.3.1).
 //!
 //! The IMDCT of `M = N/2` coefficients is computed from a DCT-IV of size `M`, which in turn is an
-//! `M/2`-point complex FFT between two rotations (`ROT_*` tables). The FFT is iterative radix-2 with
-//! the bit reversal folded into the first rotation. Every buffer is a fixed-size array, so the
-//! kernels index with constants and loop bounds the compiler can see.
+//! `M/2`-point complex FFT between two rotations (`ROT_*` and `POST_*` tables). The FFT is
+//! iterative radix-2 on split real and imaginary arrays, with the bit reversal folded into the
+//! first rotation and each stage's twiddles stored contiguously (`TW_RE`, `TW_IM`), so every
+//! butterfly loop runs over contiguous slices and vectorises. Every buffer is a fixed-size array.
 
-use crate::tables::generated::{POST_LONG, POST_SHORT, ROT_LONG, ROT_SHORT, TWIDDLE_512};
-
-/// One complex value.
-#[derive(Clone, Copy, Default, Debug)]
-pub(crate) struct Complex {
-    pub(crate) re: f32,
-    pub(crate) im: f32,
-}
+use crate::tables::generated::{POST_LONG, POST_SHORT, ROT_LONG, ROT_SHORT, TW_IM, TW_RE};
 
 /// `log2` of the long FFT size (512).
 const LONG_BITS: u32 = 9;
@@ -34,82 +28,112 @@ const fn bit_reverse_table<const N: usize>(bits: u32) -> [u16; N] {
 static BITREV_512: [u16; 512] = bit_reverse_table::<512>(LONG_BITS);
 static BITREV_64: [u16; 64] = bit_reverse_table::<64>(SHORT_BITS);
 
-/// In-place radix-2 decimation-in-time FFT of `N` points (input already in bit-reversed order).
-/// `STRIDE` is `512 / N`, the step through the 512-point twiddle table.
+/// In-place radix-2 decimation-in-time FFT of `N` points on split arrays (input in bit-reversed
+/// order).
 #[inline(always)]
-#[allow(clippy::indexing_slicing)] // every index is below N: see the loop bounds.
-fn fft<const N: usize, const STRIDE: usize>(z: &mut [Complex; N]) {
-    // First two stages as one radix-4 pass: twiddles are 1 and -i.
-    for c in z.chunks_exact_mut(4) {
-        let (a, b, cc, d) = (c[0], c[1], c[2], c[3]);
-        let s0 = Complex { re: a.re + b.re, im: a.im + b.im };
-        let s1 = Complex { re: a.re - b.re, im: a.im - b.im };
-        let s2 = Complex { re: cc.re + d.re, im: cc.im + d.im };
-        let s3 = Complex { re: cc.re - d.re, im: cc.im - d.im };
-        c[0] = Complex { re: s0.re + s2.re, im: s0.im + s2.im };
-        c[2] = Complex { re: s0.re - s2.re, im: s0.im - s2.im };
-        // s3 * (-i) = (s3.im, -s3.re)
-        c[1] = Complex { re: s1.re + s3.im, im: s1.im - s3.re };
-        c[3] = Complex { re: s1.re - s3.im, im: s1.im + s3.re };
+#[allow(clippy::indexing_slicing)] // chunks of 4 and the stage twiddle ranges `h-1..2h-1 <= 511` are in bounds.
+fn fft<const N: usize>(re: &mut [f32; N], im: &mut [f32; N]) {
+    // First two stages as one radix-4 pass: twiddles 1 and -i.
+    for (r, i) in re.chunks_exact_mut(4).zip(im.chunks_exact_mut(4)) {
+        let (s0r, s0i) = (r[0] + r[1], i[0] + i[1]);
+        let (s1r, s1i) = (r[0] - r[1], i[0] - i[1]);
+        let (s2r, s2i) = (r[2] + r[3], i[2] + i[3]);
+        let (s3r, s3i) = (r[2] - r[3], i[2] - i[3]);
+        r[0] = s0r + s2r;
+        i[0] = s0i + s2i;
+        r[2] = s0r - s2r;
+        i[2] = s0i - s2i;
+        // s3 * (-i) = (s3i, -s3r)
+        r[1] = s1r + s3i;
+        i[1] = s1i - s3r;
+        r[3] = s1r - s3i;
+        i[3] = s1i + s3r;
     }
     let mut half = 4;
     while half < N {
-        let step = (N / (2 * half)) * STRIDE;
-        for block in z.chunks_exact_mut(2 * half) {
-            let (lo, hi) = block.split_at_mut(half);
-            for (j, (a, b)) in lo.iter_mut().zip(hi.iter_mut()).enumerate() {
-                let t = j * step;
-                let wr = TWIDDLE_512[2 * t];
-                let wi = TWIDDLE_512[2 * t + 1];
-                let br = b.re * wr - b.im * wi;
-                let bi = b.re * wi + b.im * wr;
-                *b = Complex { re: a.re - br, im: a.im - bi };
-                *a = Complex { re: a.re + br, im: a.im + bi };
+        let twr = &TW_RE[half - 1..2 * half - 1];
+        let twi = &TW_IM[half - 1..2 * half - 1];
+        for (br, bi) in re.chunks_exact_mut(2 * half).zip(im.chunks_exact_mut(2 * half)) {
+            let (lr, hr) = br.split_at_mut(half);
+            let (li, hi) = bi.split_at_mut(half);
+            for j in 0..half {
+                let (wr, wi) = (twr[j], twi[j]);
+                let (xr, xi) = (hr[j], hi[j]);
+                let tr = xr * wr - xi * wi;
+                let ti = xr * wi + xi * wr;
+                let (ar, ai) = (lr[j], li[j]);
+                hr[j] = ar - tr;
+                hi[j] = ai - ti;
+                lr[j] = ar + tr;
+                li[j] = ai + ti;
             }
         }
         half *= 2;
     }
 }
 
-/// Inverse MDCT of 1024 coefficients to 2048 samples, including the standard's `2/N` factor and
-/// an extra `scale` (the decoder passes `1/32768` to produce output in `[-1, 1]`).
+/// Inverse MDCT of 1024 coefficients to 2048 samples (and 128 to 256), including the standard's
+/// `2/N` factor and an extra `scale` (the decoder passes `1/32768` for output in `[-1, 1]`).
 pub(crate) struct Imdct {
-    z_long: [Complex; 512],
+    re_long: [f32; 512],
+    im_long: [f32; 512],
     u_long: [f32; 1024],
-    z_short: [Complex; 64],
+    re_short: [f32; 64],
+    im_short: [f32; 64],
     u_short: [f32; 128],
 }
 
 impl Imdct {
     pub(crate) fn new() -> Self {
         Self {
-            z_long: [Complex::default(); 512],
+            re_long: [0.0; 512],
+            im_long: [0.0; 512],
             u_long: [0.0; 1024],
-            z_short: [Complex::default(); 64],
+            re_short: [0.0; 64],
+            im_short: [0.0; 64],
             u_short: [0.0; 128],
         }
     }
 
     /// IMDCT of `spec` (1024 values) into `out` (2048 values).
-    #[allow(clippy::indexing_slicing)] // indices are below the fixed array lengths by the loop bounds.
     pub(crate) fn long(&mut self, spec: &[f32; 1024], out: &mut [f32; 2048], scale: f32) {
-        dct4::<1024, 512, 1>(spec, &mut self.z_long, &mut self.u_long, &ROT_LONG, &POST_LONG, &BITREV_512, scale / 1024.0);
+        dct4::<1024, 512>(
+            spec,
+            &mut self.re_long,
+            &mut self.im_long,
+            &mut self.u_long,
+            &ROT_LONG,
+            &POST_LONG,
+            &BITREV_512,
+            scale / 1024.0,
+        );
         expand::<1024, 2048>(&self.u_long, out);
     }
 
     /// IMDCT of `spec` (128 values) into `out` (256 values).
     pub(crate) fn short(&mut self, spec: &[f32; 128], out: &mut [f32; 256], scale: f32) {
-        dct4::<128, 64, 8>(spec, &mut self.z_short, &mut self.u_short, &ROT_SHORT, &POST_SHORT, &BITREV_64, scale / 128.0);
+        dct4::<128, 64>(
+            spec,
+            &mut self.re_short,
+            &mut self.im_short,
+            &mut self.u_short,
+            &ROT_SHORT,
+            &POST_SHORT,
+            &BITREV_64,
+            scale / 128.0,
+        );
         expand::<128, 256>(&self.u_short, out);
     }
 }
 
 /// DCT-IV of size `M` (`H = M/2` complex points): `u[n] = scale * sum_k x[k] cos(pi/M (n+1/2)(k+1/2))`.
 #[inline(always)]
-#[allow(clippy::indexing_slicing)] // n, k < H, so 2n < M, M-1-2n < M, 2n+1 < 2H = rot.len() = post.len() and bitrev[n] < H.
-fn dct4<const M: usize, const H: usize, const STRIDE: usize>(
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::indexing_slicing)] // n, k < H: 2n < M, M-1-2n < M, 2n+1 < 2H = rot.len() = post.len(), bitrev[n] < H.
+fn dct4<const M: usize, const H: usize>(
     x: &[f32; M],
-    z: &mut [Complex; H],
+    re: &mut [f32; H],
+    im: &mut [f32; H],
     u: &mut [f32; M],
     rot: &[f32],
     post: &[f32],
@@ -119,19 +143,19 @@ fn dct4<const M: usize, const H: usize, const STRIDE: usize>(
     let rot = &rot[..2 * H];
     let post = &post[..2 * H];
     for n in 0..H {
-        let re = x[2 * n];
-        let im = x[M - 1 - 2 * n];
+        let a = x[2 * n];
+        let b = x[M - 1 - 2 * n];
         let (c, s) = (rot[2 * n] * scale, rot[2 * n + 1] * scale);
-        z[usize::from(bitrev[n])] = Complex { re: re * c - im * s, im: re * s + im * c };
+        let t = usize::from(bitrev[n]) & (H - 1);
+        re[t] = a * c - b * s;
+        im[t] = a * s + b * c;
     }
-    fft::<H, STRIDE>(z);
+    fft::<H>(re, im);
     for k in 0..H {
         let (c, s) = (post[2 * k], post[2 * k + 1]);
-        let v = z[k];
-        let re = v.re * c - v.im * s;
-        let im = v.re * s + v.im * c;
-        u[2 * k] = re;
-        u[M - 1 - 2 * k] = -im;
+        let (vr, vi) = (re[k], im[k]);
+        u[2 * k] = vr * c - vi * s;
+        u[M - 1 - 2 * k] = -(vr * s + vi * c);
     }
 }
 
@@ -210,5 +234,26 @@ mod tests {
             let err = out.iter().zip(&want).map(|(a, b)| (*a as f64 - b).abs()).fold(0.0, f64::max);
             assert!(err < 2e-6, "max error {err}");
         }
+    }
+}
+
+#[cfg(test)]
+mod timing {
+    use super::*;
+
+    /// `cargo test --release --lib timing -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn imdct_timing() {
+        let mut im = Imdct::new();
+        let spec = [0.01f32; 1024];
+        let mut out = [0.0f32; 2048];
+        let n = 51_682; // 10 minutes of stereo at 44.1 kHz
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            im.long(core::hint::black_box(&spec), &mut out, 1.0);
+            core::hint::black_box(&out);
+        }
+        std::eprintln!("long imdct x{n}: {:?}", t.elapsed());
     }
 }

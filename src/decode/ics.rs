@@ -160,8 +160,6 @@ pub(crate) struct Ics {
     /// Scalefactor, intensity position or noise energy of each band.
     pub(crate) sf: [i32; BANDS],
     pub(crate) tns: Tns,
-    /// Quantised values, window `w` at `w * 128`.
-    q: [i32; 1024],
     /// Dequantised spectrum, window `w` at `w * 128`.
     pub(crate) coef: [f32; 1024],
 }
@@ -174,7 +172,6 @@ impl Ics {
             band_type: [0; BANDS],
             sf: [0; BANDS],
             tns: Tns::default(),
-            q: [0; 1024],
             coef: [0.0; 1024],
         }
     }
@@ -205,20 +202,7 @@ impl Ics {
         if br.overrun() {
             return Err(DecodeError::Truncated);
         }
-        self.read_spectral(br)?;
-        if let Some(p) = pulse {
-            for i in 0..p.count {
-                let (Some(&pos), Some(&amp)) = (p.pos.get(i), p.amp.get(i)) else { continue };
-                if let Some(q) = self.q.get_mut(pos) {
-                    *q += if *q > 0 { amp } else { -amp };
-                    if q.unsigned_abs() > 8191 {
-                        return Err(DecodeError::Malformed("pulse makes a quantised value exceed 8191"));
-                    }
-                }
-            }
-        }
-        self.dequantise();
-        Ok(())
+        self.read_spectral(br, pulse.as_ref())
     }
 
     fn read_section_data(&mut self, br: &mut BitReader<'_>) -> Result<(), DecodeError> {
@@ -368,40 +352,14 @@ impl Ics {
         Ok(())
     }
 
-    /// Reads `spectral_data()` into `q`.
-    fn read_spectral(&mut self, br: &mut BitReader<'_>) -> Result<(), DecodeError> {
-        self.q = [0; 1024];
-        let info = self.info;
-        let mut window = 0usize;
-        for g in 0..info.num_groups {
-            let glen = usize::from(info.group_len.get(g).copied().unwrap_or(0));
-            let row = g * GROUP_STRIDE;
-            for sfb in 0..info.max_sfb {
-                let cb = self.band_type.get(row + sfb).copied().unwrap_or(ZERO_HCB);
-                if cb == ZERO_HCB || cb > ESC_HCB {
-                    continue;
-                }
-                let (start, end) = info.band(sfb);
-                for w in window..window + glen {
-                    let base = w * 128;
-                    if let Some(dst) = self.q.get_mut(base + start..base + end) {
-                        decode_band(br, cb, dst)?;
-                    }
-                }
-            }
-            window += glen;
-        }
-        if br.overrun() {
-            return Err(DecodeError::Truncated);
-        }
-        Ok(())
-    }
-
-    /// Dequantises `q` into `coef`: `sign(q) * |q|^(4/3) * 2^((sf - 100) / 4)` in spectral bands,
-    /// zero elsewhere (noise and intensity bands are filled later).
-    fn dequantise(&mut self) {
+    /// Reads `spectral_data()` and dequantises it into `coef`: `sign(q) * |q|^(4/3) *
+    /// 2^((sf - 100) / 4)` in spectral bands, zero elsewhere (noise and intensity bands are filled
+    /// later). Pulses (long windows only) are added to the quantised values of the band they fall in.
+    fn read_spectral(&mut self, br: &mut BitReader<'_>, pulse: Option<&Pulse>) -> Result<(), DecodeError> {
         self.coef = [0.0; 1024];
         let info = self.info;
+        // Widest band: 96 coefficients (the last long band at 44.1 and 48 kHz).
+        let mut q = [0i32; 128];
         let mut window = 0usize;
         for g in 0..info.num_groups {
             let glen = usize::from(info.group_len.get(g).copied().unwrap_or(0));
@@ -413,17 +371,31 @@ impl Ics {
                 }
                 let gain = pow2_quarter(self.sf.get(row + sfb).copied().unwrap_or(100) - 100);
                 let (start, end) = info.band(sfb);
+                let Some(q) = q.get_mut(..end - start) else { continue };
                 for w in window..window + glen {
+                    decode_band(br, cb, q)?;
+                    if let Some(p) = pulse {
+                        for (&pos, &amp) in p.pos.iter().zip(&p.amp).take(p.count) {
+                            if let Some(v) = pos.checked_sub(start).and_then(|i| q.get_mut(i)) {
+                                *v += if *v > 0 { amp } else { -amp };
+                                if v.unsigned_abs() > 8191 {
+                                    return Err(DecodeError::Malformed("pulse makes a quantised value exceed 8191"));
+                                }
+                            }
+                        }
+                    }
                     let base = w * 128;
-                    if let (Some(src), Some(dst)) =
-                        (self.q.get(base + start..base + end), self.coef.get_mut(base + start..base + end))
-                    {
-                        dequantise_band(src, dst, gain);
+                    if let Some(dst) = self.coef.get_mut(base + start..base + end) {
+                        dequantise_band(q, dst, gain);
                     }
                 }
             }
             window += glen;
         }
+        if br.overrun() {
+            return Err(DecodeError::Truncated);
+        }
+        Ok(())
     }
 }
 
@@ -443,7 +415,7 @@ pub(crate) fn pow2_quarter(e: i32) -> f32 {
 }
 
 /// Dequantises one band. `|q| <= 8191` holds for every value: codebooks 1 to 10 give at most 12,
-/// escapes are capped at 8191 in [`decode_band`], and pulses are checked in [`Ics::read`].
+/// escapes are capped at 8191 in [`decode_band`], and pulses are checked where they are added.
 #[inline(always)]
 #[allow(unsafe_code)]
 fn dequantise_band(src: &[i32], dst: &mut [f32], gain: f32) {

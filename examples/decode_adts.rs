@@ -34,10 +34,14 @@ fn main() -> Result<(), BoxError> {
             let (profile, index, channels) = (h[2] >> 6, (h[2] >> 2) & 15, ((h[2] & 1) << 2) | (h[3] >> 6));
             config = Some(AudioSpecificConfig::from_adts(profile, index, channels)?);
         }
-        aus.push(data.get(pos + header..pos + len).ok_or("truncated ADTS frame")?);
-        if len == 0 {
-            return Err("zero-length ADTS frame".into());
+        if len <= header {
+            return Err(format!("bad ADTS frame length at byte {pos}").into());
         }
+        let Some(au) = data.get(pos + header..pos + len) else {
+            eprintln!("ignoring the truncated last frame at byte {pos}");
+            break;
+        };
+        aus.push(au);
         pos += len;
     }
     let config = config.ok_or("no ADTS frames")?;

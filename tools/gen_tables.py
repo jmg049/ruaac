@@ -10,8 +10,7 @@ Tables:
   long (N = 2048, alpha 4) and short (N = 256, alpha 6);
 - |q|^(4/3) for q in 0..=8191 (the inverse quantiser);
 - the DCT-IV pre- and post-rotation factors for N = 2048 and N = 256;
-- the twiddle factors of the 512-point complex FFT (the 64-point FFT uses
-  every eighth one).
+- the twiddle factors of every stage of the radix-2 FFT, up to 512 points.
 """
 
 import math
@@ -124,13 +123,21 @@ def main():
         )
         parts.append(emit(name, vals))
 
-    vals = []
-    for k in range(256):
-        a = 2.0 * math.pi * k / 512.0
-        vals.append(math.cos(a))
-        vals.append(-math.sin(a))
-    parts.append("/// FFT twiddles `exp(-2*pi*i*k/512)` as (re, im) pairs, k in 0..256.")
-    parts.append(emit("TWIDDLE_512", vals))
+    # FFT stage twiddles: the butterflies of a stage of half-size h use exp(-2*pi*i*j/(2h)) for
+    # j in 0..h, stored contiguously at offset h - 1 (h = 1, 2, 4, ..., 256), real and imaginary
+    # parts in separate arrays.
+    re, im = [], []
+    h = 1
+    while h <= 256:
+        for j in range(h):
+            a = math.pi * j / h
+            re.append(math.cos(a))
+            im.append(-math.sin(a))
+        h *= 2
+    parts.append("/// FFT stage twiddles, real parts: stage of half-size `h` at offset `h - 1`.")
+    parts.append(emit("TW_RE", re))
+    parts.append("/// FFT stage twiddles, imaginary parts.")
+    parts.append(emit("TW_IM", im))
 
     # TNS coefficient dequantisation (4.6.9.3): sin(c / iqfac), iqfac depending on the sign of c,
     # for c in -2^(res-1) .. 2^(res-1)-1, stored from the most negative value up.
