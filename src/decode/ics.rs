@@ -379,20 +379,24 @@ impl Ics {
                 let gain = pow2_quarter(self.sf.get(row + sfb).copied().unwrap_or(100) - 100);
                 let Some(q) = q.get_mut(..end - start) else { continue };
                 for w in window..window + glen {
-                    decode_band(br, cb, q)?;
-                    if let Some(p) = pulse {
-                        for (&pos, &amp) in p.pos.iter().zip(&p.amp).take(p.count) {
-                            if let Some(v) = pos.checked_sub(start).and_then(|i| q.get_mut(i)) {
-                                *v += if *v > 0 { amp } else { -amp };
-                                if v.unsigned_abs() > 8191 {
-                                    return Err(DecodeError::Malformed("pulse makes a quantised value exceed 8191"));
-                                }
+                    let base = w * 128;
+                    let Some(dst) = self.coef.get_mut(base + start..base + end) else { continue };
+                    let Some(p) = pulse else {
+                        // Common case: decode and dequantise in one pass.
+                        decode_band(br, cb, dst, |v| dequantise(v, gain))?;
+                        continue;
+                    };
+                    decode_band(br, cb, q, |v| v)?;
+                    for (&pos, &amp) in p.pos.iter().zip(&p.amp).take(p.count) {
+                        if let Some(v) = pos.checked_sub(start).and_then(|i| q.get_mut(i)) {
+                            *v += if *v > 0 { amp } else { -amp };
+                            if v.unsigned_abs() > 8191 {
+                                return Err(DecodeError::Malformed("pulse makes a quantised value exceed 8191"));
                             }
                         }
                     }
-                    let base = w * 128;
-                    if let Some(dst) = self.coef.get_mut(base + start..base + end) {
-                        dequantise_band(q, dst, gain);
+                    for (d, &v) in dst.iter_mut().zip(q.iter()) {
+                        *d = dequantise(v, gain);
                     }
                 }
             }
@@ -430,18 +434,18 @@ pub(crate) fn pow2_quarter(e: i32) -> f32 {
     f32::from_bits(((int + 127) as u32) << 23) * frac
 }
 
-/// Dequantises one band. `|q| <= 8191` holds for every value: codebooks 1 to 10 give at most 12,
-/// escapes are capped at 8191 in [`decode_band`], and pulses are checked where they are added.
+/// Dequantises one value: `sign(q) * |q|^(4/3) * gain`. `|q| <= 8191` holds for every value
+/// passed in: codebooks 1 to 10 give at most 12, escapes are capped at 8191 in [`read_escape`],
+/// and pulses are checked where they are added.
 #[inline(always)]
 #[allow(unsafe_code)]
-fn dequantise_band(src: &[i32], dst: &mut [f32], gain: f32) {
-    for (d, &q) in dst.iter_mut().zip(src) {
-        let a = q.unsigned_abs() as usize;
-        // SAFETY: `a <= 8191 < POW43.len()` by the bound stated above, which every writer of `q`
-        // enforces at parse time.
-        let mag = unsafe { *POW43.get_unchecked(a) } * gain;
-        *d = if q < 0 { -mag } else { mag };
-    }
+fn dequantise(q: i32, gain: f32) -> f32 {
+    let a = q.unsigned_abs() as usize;
+    debug_assert!(a < POW43.len());
+    // SAFETY: `a <= 8191 < POW43.len()` by the bound stated above, which every producer of `q`
+    // enforces at parse time.
+    let mag = unsafe { *POW43.get_unchecked(a) } * gain;
+    if q < 0 { -mag } else { mag }
 }
 
 /// Values of a 4-tuple codebook index (books 1 to 4): `idx = 27w + 9x + 3y + z`, minus `bias`.
@@ -484,14 +488,19 @@ static UNPACK_17: [[i8; 2]; 289] = unpack2::<289>(17, 0);
 /// codebook's index is below its unpack table's length by construction (the decoded index is a
 /// position in that codebook, whose length is the table's).
 #[inline]
-fn decode_band(br: &mut BitReader<'_>, cb: u8, dst: &mut [i32]) -> Result<(), DecodeError> {
+fn decode_band<T: Copy>(
+    br: &mut BitReader<'_>,
+    cb: u8,
+    dst: &mut [T],
+    out: impl Fn(i32) -> T,
+) -> Result<(), DecodeError> {
     let Some(book) = SPECTRAL.get(usize::from(cb) - 1) else {
         return Ok(());
     };
-    let pair = |t: &mut [i32], v: [i8; 2]| {
+    let pair = |t: &mut [T], y: i32, z: i32| {
         if let [a, b] = t {
-            *a = i32::from(v[0]);
-            *b = i32::from(v[1]);
+            *a = out(y);
+            *b = out(z);
         }
     };
     match cb {
@@ -499,7 +508,7 @@ fn decode_band(br: &mut BitReader<'_>, cb: u8, dst: &mut [i32]) -> Result<(), De
             for t in dst.chunks_exact_mut(4) {
                 let v = UNPACK_SIGNED4.get(book.decode(br) as usize).copied().unwrap_or_default();
                 for (d, x) in t.iter_mut().zip(v) {
-                    *d = i32::from(x);
+                    *d = out(i32::from(x));
                 }
             }
         },
@@ -508,13 +517,14 @@ fn decode_band(br: &mut BitReader<'_>, cb: u8, dst: &mut [i32]) -> Result<(), De
                 let v = UNPACK_UNSIGNED4.get(book.decode(br) as usize).copied().unwrap_or_default();
                 for (d, x) in t.iter_mut().zip(v) {
                     let x = i32::from(x);
-                    *d = if x != 0 && br.bit() { -x } else { x };
+                    *d = out(if x != 0 && br.bit() { -x } else { x });
                 }
             }
         },
         5 | 6 => {
             for t in dst.chunks_exact_mut(2) {
-                pair(t, UNPACK_SIGNED9.get(book.decode(br) as usize).copied().unwrap_or_default());
+                let v = UNPACK_SIGNED9.get(book.decode(br) as usize).copied().unwrap_or_default();
+                pair(t, i32::from(v[0]), i32::from(v[1]));
             }
         },
         _ => {
@@ -541,10 +551,7 @@ fn decode_band(br: &mut BitReader<'_>, cb: u8, dst: &mut [i32]) -> Result<(), De
                         z = z.signum() * read_escape(br)?;
                     }
                 }
-                if let [a, b] = t {
-                    *a = y;
-                    *b = z;
-                }
+                pair(t, y, z);
             }
         },
     }
