@@ -141,40 +141,89 @@ fn ffmpeg_decodes_our_streams_identically() {
 }
 
 #[test]
-#[ignore]
-fn diag_snr() {
-    let rate = 48000u32;
-    let frames = 96000;
-    for (label, pcm) in [
-        (
-            "sine1k",
-            (0..frames)
-                .map(|n| 0.5 * (2.0 * std::f32::consts::PI * 1000.0 * n as f32 / rate as f32).sin())
-                .collect::<Vec<f32>>(),
-        ),
-        ("noise", {
-            let mut s = 1u32;
-            (0..frames)
-                .map(|_| {
-                    s = s.wrapping_mul(1664525).wrapping_add(1013904223);
-                    ((s >> 8) as f32 / 16777216.0 - 0.5) * 0.5
-                })
-                .collect()
-        }),
+fn rejects_bad_options_and_input() {
+    use ruaac::{AacEncoder, EncodeError};
+    assert_eq!(
+        AacEncoder::new(&EncoderOptions::new(44_000, 2)).err(),
+        Some(EncodeError::InvalidSampleRate)
+    );
+    assert_eq!(
+        AacEncoder::new(&EncoderOptions::new(44_100, 7)).err(),
+        Some(EncodeError::InvalidChannels)
+    );
+    assert_eq!(
+        AacEncoder::new(&EncoderOptions::new(44_100, 0)).err(),
+        Some(EncodeError::InvalidChannels)
+    );
+    assert_eq!(
+        AacEncoder::new(&EncoderOptions::new(44_100, 2).bitrate(1000)).err(),
+        Some(EncodeError::InvalidBitrate)
+    );
+    assert_eq!(
+        AacEncoder::new(&EncoderOptions::new(44_100, 1).bitrate(10_000_000)).err(),
+        Some(EncodeError::InvalidBitrate)
+    );
+    assert_eq!(
+        AacEncoder::new(&EncoderOptions::new(44_100, 1).quality(0)).err(),
+        Some(EncodeError::InvalidBitrate)
+    );
+    let mut enc = AacEncoder::new(&EncoderOptions::new(44_100, 2)).unwrap();
+    let mut out = Vec::new();
+    assert_eq!(enc.encode(&[0.0; 3], &mut out), Err(EncodeError::InvalidInput));
+    assert_eq!(enc.encode(&[0.0; 4096], &mut out), Err(EncodeError::InvalidInput));
+    assert_eq!(enc.encode(&[], &mut out), Err(EncodeError::InvalidInput));
+    enc.encode(&[0.0; 100], &mut out).unwrap();
+    assert_eq!(enc.encode(&[0.0; 2048], &mut out), Err(EncodeError::InvalidInput));
+}
+
+/// Non-finite and out-of-range input encodes to a valid stream without panicking.
+#[test]
+fn hostile_input_encodes_to_a_valid_stream() {
+    let frames = 8192;
+    let mut pcm: Vec<f32> = (0..2 * frames)
+        .map(|i| ((i * 7919) % 1000) as f32 / 100.0 - 5.0)
+        .collect();
+    pcm[10] = f32::NAN;
+    pcm[5000] = f32::INFINITY;
+    pcm[9000] = f32::NEG_INFINITY;
+    pcm[12000] = 1e30;
+    for opts in [
+        EncoderOptions::new(48000, 2).bitrate(64_000),
+        EncoderOptions::new(48000, 2).quality(10),
     ] {
+        let (config, aus, _) = ruaac_encode(&pcm, 2, frames, &opts);
+        let (_, out) = ruaac_decode_aus(&config.to_bytes(), &aus);
+        assert!(out.iter().all(|v| v.is_finite()));
+        for au in &aus {
+            assert!(au.len() * 8 <= 6144 * 2);
+        }
+    }
+}
+
+/// Multichannel layouts and quality mode round trip.
+#[test]
+fn multichannel_and_quality_round_trip() {
+    for &ch in &[3usize, 4, 5, 6, 8] {
+        let frames = 20_000;
+        let pcm: Vec<f32> = (0..ch)
+            .flat_map(|c| {
+                sine_sweep(48000, 1, frames)
+                    .into_iter()
+                    .map(move |v| v * (0.4 + 0.1 * c as f32))
+            })
+            .collect();
         for opts in [
-            EncoderOptions::new(rate, 1).bitrate(64_000),
-            EncoderOptions::new(rate, 1).bitrate(256_000),
-            EncoderOptions::new(rate, 1).quality(10),
+            EncoderOptions::new(48000, ch),
+            EncoderOptions::new(48000, ch).quality(5),
         ] {
-            let (config, aus, _) = ruaac_encode(&pcm, 1, frames, &opts);
+            let (config, aus, padding) = ruaac_encode(&pcm, ch, frames, &opts);
+            assert_eq!(config.channels(), ch);
+            assert_eq!(aus.len() as u64 * 1024, (ENCODER_DELAY + frames) as u64 + padding);
             let out = decode_trimmed(&config, &aus, frames);
-            let bytes: usize = aus.iter().map(Vec::len).sum();
-            eprintln!(
-                "{label} {opts:?}: SNR {:.1} dB, {:.0} b/s",
-                snr_db(&pcm[2048..], &out[2048..]),
-                bytes as f64 * 8.0 / 2.0
-            );
+            // The LFE channel (last, for 6 and 8 channels) is band-limited; check the others.
+            let full = if ch >= 6 { ch - 1 } else { ch };
+            let snr = snr_db(&pcm[..full * frames], &out[..full * frames]);
+            assert!(snr > 8.0, "{ch} channels {opts:?}: snr {snr}");
         }
     }
 }

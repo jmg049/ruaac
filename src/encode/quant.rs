@@ -223,8 +223,9 @@ mod tests {
 mod noise_model {
     use super::*;
 
+    /// The scalefactor prediction's noise model, `(4/27) * 2^(3(s - 100)/8) * sum(sqrt|x|)`,
+    /// against the actual quantisation error while the values are not mostly zero.
     #[test]
-    #[ignore]
     fn predicted_noise_matches_actual() {
         let steps = StepTable::new();
         let mut s = 7u32;
@@ -237,7 +238,7 @@ mod noise_model {
         let xa: Vec<f32> = x.iter().map(|v| v.abs().powf(0.75)).collect();
         let s_half: f32 = x.iter().map(|v| v.abs().sqrt()).sum();
         let e: f32 = x.iter().map(|v| v * v).sum();
-        for sf in [100, 120, 140, 160, 180] {
+        for sf in [100, 120, 140] {
             let mut q = [0i32; 64];
             quantise(&x, &xa, steps.inv(sf), &mut q);
             let d: f32 = x
