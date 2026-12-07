@@ -213,6 +213,60 @@ impl Imdct {
         );
         expand::<128, 256>(&self.u_short, out);
     }
+
+    /// Forward MDCT of 2048 windowed samples to 1024 coefficients, the transpose of
+    /// [`long`](Self::long): `X[k] = scale * sum_n x[n] cos(pi/1024 (n + n0)(k + 1/2))`. With
+    /// `scale = 2` it is the standard's analysis transform, which [`long`](Self::long) inverts
+    /// (time-domain aliasing cancellation) for windows meeting the Princen-Bradley condition.
+    #[allow(dead_code)]
+    pub(crate) fn forward_long(&mut self, x: &[f32; 2048], out: &mut [f32; 1024], scale: f32) {
+        let mut folded = [0.0f32; 1024];
+        fold::<1024, 2048>(x, &mut folded);
+        dct4::<1024, 512>(
+            &folded,
+            &mut self.re_long,
+            &mut self.im_long,
+            out,
+            &[&ROT_LONG_RE, &ROT_LONG_IM, &POST_LONG_RE, &POST_LONG_IM],
+            &BITREV_512,
+            scale,
+        );
+    }
+
+    /// Forward MDCT of 256 windowed samples to 128 coefficients (see
+    /// [`forward_long`](Self::forward_long)).
+    #[allow(dead_code)]
+    pub(crate) fn forward_short(&mut self, x: &[f32; 256], out: &mut [f32; 128], scale: f32) {
+        let mut folded = [0.0f32; 128];
+        fold::<128, 256>(x, &mut folded);
+        dct4::<128, 64>(
+            &folded,
+            &mut self.re_short,
+            &mut self.im_short,
+            out,
+            &[&ROT_SHORT_RE, &ROT_SHORT_IM, &POST_SHORT_RE, &POST_SHORT_IM],
+            &BITREV_64,
+            scale,
+        );
+    }
+}
+
+/// The transpose of [`expand`]: folds 2M samples into the M inputs of the DCT-IV,
+/// `f[i] = x[i - M/2]` (for `i >= M/2`) `- x[3M/2 - 1 - i] - x[i + 3M/2]` (for `i < M/2`).
+#[inline(always)]
+fn fold<const M: usize, const N: usize>(x: &[f32; N], f: &mut [f32; M]) {
+    let (x_q1, rest) = x.split_at(M / 2);
+    let (x_mid, x_q4) = rest.split_at(M);
+    let (f_lo, f_hi) = f.split_at_mut(M / 2);
+    // f[M/2 + n] gets +x[n] (n < M/2); f[i] gets -x[M/2 + j] for the middle with i = M - 1 - j;
+    // f[n] gets -x[3M/2 + n] (n < M/2).
+    let (mid_a, mid_b) = x_mid.split_at(M / 2);
+    for ((d, &a), &m) in f_hi.iter_mut().zip(x_q1).zip(mid_a.iter().rev()) {
+        *d = a - m;
+    }
+    for ((d, &q), &m) in f_lo.iter_mut().zip(x_q4).zip(mid_b.iter().rev()) {
+        *d = -q - m;
+    }
 }
 
 /// DCT-IV of size `M` (`H = M/2` complex points): `u[n] = scale * sum_k x[k] cos(pi/M (n+1/2)(k+1/2))`.
@@ -301,6 +355,53 @@ mod tests {
                 (s >> 8) as f32 / (1 << 24) as f32 - 0.5
             })
             .collect()
+    }
+
+    #[test]
+    fn forward_and_inverse_reconstruct_with_overlap_add() {
+        use crate::tables::generated::{SINE_LONG, SINE_SHORT};
+        let mut t = Imdct::new();
+        // Long: three overlapping frames of a random signal; the middle 1024 samples reconstruct.
+        let x = signal(4096, 3);
+        let mut out = vec![0.0f64; 4096];
+        for f in 0..3 {
+            let mut block = [0.0f32; 2048];
+            for n in 0..2048 {
+                let w = if n < 1024 { SINE_LONG[n] } else { SINE_LONG[2047 - n] };
+                block[n] = x[f * 1024 + n] * w;
+            }
+            let mut spec = [0.0f32; 1024];
+            t.forward_long(&block, &mut spec, 2.0);
+            let mut y = [0.0f32; 2048];
+            t.long(&spec, &mut y, 1.0);
+            for n in 0..2048 {
+                let w = if n < 1024 { SINE_LONG[n] } else { SINE_LONG[2047 - n] };
+                out[f * 1024 + n] += (y[n] * w) as f64;
+            }
+        }
+        for n in 1024..3072 {
+            assert!((out[n] - x[n] as f64).abs() < 1e-5, "long n = {n}");
+        }
+        // Short.
+        let mut out = vec![0.0f64; 512];
+        for f in 0..3 {
+            let mut block = [0.0f32; 256];
+            for n in 0..256 {
+                let w = if n < 128 { SINE_SHORT[n] } else { SINE_SHORT[255 - n] };
+                block[n] = x[f * 128 + n] * w;
+            }
+            let mut spec = [0.0f32; 128];
+            t.forward_short(&block, &mut spec, 2.0);
+            let mut y = [0.0f32; 256];
+            t.short(&spec, &mut y, 1.0);
+            for n in 0..256 {
+                let w = if n < 128 { SINE_SHORT[n] } else { SINE_SHORT[255 - n] };
+                out[f * 128 + n] += (y[n] * w) as f64;
+            }
+        }
+        for n in 128..384 {
+            assert!((out[n] - x[n] as f64).abs() < 1e-5, "short n = {n}");
+        }
     }
 
     #[test]
