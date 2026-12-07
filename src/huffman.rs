@@ -57,10 +57,70 @@ const fn sub_widths(book: &[(u32, u8)]) -> [u8; 1 << FIRST_BITS] {
     sub
 }
 
+/// How a table's leaves describe a codeword (see [`leaf`]).
+#[derive(Clone, Copy)]
+enum Kind {
+    /// The codeword's index in the book (scalefactors).
+    Index,
+    /// Spectral 4-tuple, signed values -1..=1 (books 1 and 2).
+    QuadSigned,
+    /// Spectral 4-tuple, magnitudes 0..=2 followed by sign bits (books 3 and 4).
+    QuadUnsigned,
+    /// Spectral pair, signed values -4..=4 (books 5 and 6).
+    PairSigned,
+    /// Spectral pair with this modulus (8, 13 or 17), magnitudes followed by sign bits (7 to 11).
+    PairUnsigned(u32),
+}
+
+/// Bit offset of the packed values in a spectral leaf.
+pub(crate) const VALUES_SHIFT: u32 = 10;
+
+/// The leaf for codeword `index` of length `len`.
+///
+/// `Kind::Index`: `len << 16 | index`. Spectral kinds:
+/// - bits 0..5: bits consumed, the code length plus one sign bit per nonzero magnitude of the
+///   unsigned books;
+/// - bits 5..10: code length;
+/// - from bit [`VALUES_SHIFT`]: the values as unsigned digits, first value lowest: 2 bits each for
+///   4-tuples (`digit - 1` for books 1 and 2), 4 bits for books 5 and 6 (`digit - 4`), 5 bits for
+///   books 7 to 11.
+// Evaluated at compile time only (from `build`): an out-of-range index is a build error.
+#[allow(clippy::indexing_slicing)]
+const fn leaf(kind: Kind, index: u32, len: u32) -> u32 {
+    match kind {
+        Kind::Index => (len << 16) | index,
+        Kind::QuadSigned | Kind::QuadUnsigned => {
+            let d = [index / 27, (index / 9) % 3, (index / 3) % 3, index % 3];
+            let mut signs = 0;
+            let mut values = 0;
+            let mut k = 0;
+            while k < 4 {
+                if d[k] != 0 {
+                    signs += 1;
+                }
+                values |= d[k] << (2 * k);
+                k += 1;
+            }
+            let total = if matches!(kind, Kind::QuadUnsigned) {
+                len + signs
+            } else {
+                len
+            };
+            total | (len << 5) | (values << VALUES_SHIFT)
+        },
+        Kind::PairSigned => len | (len << 5) | (((index / 9) | ((index % 9) << 4)) << VALUES_SHIFT),
+        Kind::PairUnsigned(m) => {
+            let (y, z) = (index / m, index % m);
+            let total = len + (y != 0) as u32 + (z != 0) as u32;
+            total | (len << 5) | ((y | (z << 5)) << VALUES_SHIFT)
+        },
+    }
+}
+
 /// Builds the two-level table of `book`; `N` must be `table_size(book)`.
 // Evaluated at compile time only: an out-of-range index is a build error, not a panic.
 #[allow(clippy::indexing_slicing)]
-const fn build<const N: usize>(book: &[(u32, u8)]) -> [u32; N] {
+const fn build<const N: usize>(book: &[(u32, u8)], kind: Kind) -> [u32; N] {
     let mut table = [0u32; N];
     let sub = sub_widths(book);
     // Lay out the second-level tables after the first level, and write the links.
@@ -79,7 +139,7 @@ const fn build<const N: usize>(book: &[(u32, u8)]) -> [u32; N] {
     while i < book.len() {
         let (code, len) = book[i];
         let len = len as u32;
-        let leaf = (len << 16) | i as u32;
+        let leaf = leaf(kind, i as u32, len);
         if len <= FIRST_BITS {
             let start = (code << (FIRST_BITS - len)) as usize;
             let count = 1usize << (FIRST_BITS - len);
@@ -106,7 +166,7 @@ const fn build<const N: usize>(book: &[(u32, u8)]) -> [u32; N] {
     table
 }
 
-/// A compiled codebook.
+/// A compiled scalefactor codebook.
 pub(crate) struct Codebook {
     table: &'static [u32],
 }
@@ -135,28 +195,60 @@ impl Codebook {
     }
 }
 
+/// A compiled spectral codebook: the leaves carry the values, sign count and lengths (see
+/// [`leaf`]), so one lookup describes a whole codeword.
+pub(crate) struct SpectralBook {
+    table: &'static [u32],
+}
+
+impl SpectralBook {
+    /// The leaf of the codeword at the top of `bits` (left-aligned, at least 16 valid bits).
+    #[inline(always)]
+    #[allow(unsafe_code)]
+    pub(crate) fn lookup(&self, bits: u64) -> u32 {
+        let first = (bits >> (64 - FIRST_BITS)) as usize;
+        // SAFETY: as in `Codebook::decode`: `first < 1 << FIRST_BITS`, the first level's size.
+        let e = unsafe { *self.table.get_unchecked(first) };
+        if e & LINK == 0 {
+            return e;
+        }
+        let width = (e >> 16) & 0x1F;
+        let index = (e & 0xFFFF) as usize + ((bits << FIRST_BITS) >> (64 - width)) as usize;
+        // SAFETY: as in `Codebook::decode`: a second-level table of `1 << width` entries starts at
+        // the link's offset, and the added index has `width` bits.
+        unsafe { *self.table.get_unchecked(index) }
+    }
+}
+
 macro_rules! codebook {
     ($table:ident, $book:ident, $src:expr) => {
-        static $table: [u32; table_size(&$src)] = build::<{ table_size(&$src) }>(&$src);
+        static $table: [u32; table_size(&$src)] = build::<{ table_size(&$src) }>(&$src, Kind::Index);
         pub(crate) static $book: Codebook = Codebook { table: &$table };
     };
 }
 
+macro_rules! spectral {
+    ($table:ident, $book:ident, $src:expr, $kind:expr) => {
+        static $table: [u32; table_size(&$src)] = build::<{ table_size(&$src) }>(&$src, $kind);
+        pub(crate) static $book: SpectralBook = SpectralBook { table: &$table };
+    };
+}
+
 codebook!(T_SF, SCALEFACTOR, data::SCALEFACTOR);
-codebook!(T1, BOOK1, data::SPECTRAL_1);
-codebook!(T2, BOOK2, data::SPECTRAL_2);
-codebook!(T3, BOOK3, data::SPECTRAL_3);
-codebook!(T4, BOOK4, data::SPECTRAL_4);
-codebook!(T5, BOOK5, data::SPECTRAL_5);
-codebook!(T6, BOOK6, data::SPECTRAL_6);
-codebook!(T7, BOOK7, data::SPECTRAL_7);
-codebook!(T8, BOOK8, data::SPECTRAL_8);
-codebook!(T9, BOOK9, data::SPECTRAL_9);
-codebook!(T10, BOOK10, data::SPECTRAL_10);
-codebook!(T11, BOOK11, data::SPECTRAL_11);
+spectral!(T1, BOOK1, data::SPECTRAL_1, Kind::QuadSigned);
+spectral!(T2, BOOK2, data::SPECTRAL_2, Kind::QuadSigned);
+spectral!(T3, BOOK3, data::SPECTRAL_3, Kind::QuadUnsigned);
+spectral!(T4, BOOK4, data::SPECTRAL_4, Kind::QuadUnsigned);
+spectral!(T5, BOOK5, data::SPECTRAL_5, Kind::PairSigned);
+spectral!(T6, BOOK6, data::SPECTRAL_6, Kind::PairSigned);
+spectral!(T7, BOOK7, data::SPECTRAL_7, Kind::PairUnsigned(8));
+spectral!(T8, BOOK8, data::SPECTRAL_8, Kind::PairUnsigned(8));
+spectral!(T9, BOOK9, data::SPECTRAL_9, Kind::PairUnsigned(13));
+spectral!(T10, BOOK10, data::SPECTRAL_10, Kind::PairUnsigned(13));
+spectral!(T11, BOOK11, data::SPECTRAL_11, Kind::PairUnsigned(17));
 
 /// The spectral codebooks, indexed by codebook number minus one.
-pub(crate) static SPECTRAL: [&Codebook; 11] = [
+pub(crate) static SPECTRAL: [&SpectralBook; 11] = [
     &BOOK1, &BOOK2, &BOOK3, &BOOK4, &BOOK5, &BOOK6, &BOOK7, &BOOK8, &BOOK9, &BOOK10, &BOOK11,
 ];
 
@@ -164,49 +256,82 @@ pub(crate) static SPECTRAL: [&Codebook; 11] = [
 mod tests {
     use super::*;
 
-    fn all_books() -> Vec<(&'static [(u32, u8)], &'static Codebook)> {
+    type Book = (&'static [(u32, u8)], &'static SpectralBook, Kind);
+
+    fn spectral_books() -> Vec<Book> {
         vec![
-            (&data::SCALEFACTOR[..], &SCALEFACTOR),
-            (&data::SPECTRAL_1[..], &BOOK1),
-            (&data::SPECTRAL_2[..], &BOOK2),
-            (&data::SPECTRAL_3[..], &BOOK3),
-            (&data::SPECTRAL_4[..], &BOOK4),
-            (&data::SPECTRAL_5[..], &BOOK5),
-            (&data::SPECTRAL_6[..], &BOOK6),
-            (&data::SPECTRAL_7[..], &BOOK7),
-            (&data::SPECTRAL_8[..], &BOOK8),
-            (&data::SPECTRAL_9[..], &BOOK9),
-            (&data::SPECTRAL_10[..], &BOOK10),
-            (&data::SPECTRAL_11[..], &BOOK11),
+            (&data::SPECTRAL_1[..], &BOOK1, Kind::QuadSigned),
+            (&data::SPECTRAL_2[..], &BOOK2, Kind::QuadSigned),
+            (&data::SPECTRAL_3[..], &BOOK3, Kind::QuadUnsigned),
+            (&data::SPECTRAL_4[..], &BOOK4, Kind::QuadUnsigned),
+            (&data::SPECTRAL_5[..], &BOOK5, Kind::PairSigned),
+            (&data::SPECTRAL_6[..], &BOOK6, Kind::PairSigned),
+            (&data::SPECTRAL_7[..], &BOOK7, Kind::PairUnsigned(8)),
+            (&data::SPECTRAL_8[..], &BOOK8, Kind::PairUnsigned(8)),
+            (&data::SPECTRAL_9[..], &BOOK9, Kind::PairUnsigned(13)),
+            (&data::SPECTRAL_10[..], &BOOK10, Kind::PairUnsigned(13)),
+            (&data::SPECTRAL_11[..], &BOOK11, Kind::PairUnsigned(17)),
         ]
     }
 
     #[test]
     fn books_are_complete_prefix_codes() {
-        for (book, _) in all_books() {
+        let mut books: Vec<&[(u32, u8)]> = vec![&data::SCALEFACTOR[..]];
+        books.extend(spectral_books().into_iter().map(|(b, _, _)| b));
+        for book in books {
             let kraft: f64 = book.iter().map(|&(_, l)| 2f64.powi(-(l as i32))).sum();
             assert!((kraft - 1.0).abs() < 1e-12);
         }
     }
 
     #[test]
-    fn every_codeword_decodes_to_its_index() {
-        for (book, cb) in all_books() {
+    fn every_scalefactor_codeword_decodes_to_its_index() {
+        for (index, &(code, len)) in data::SCALEFACTOR.iter().enumerate() {
+            // Codeword followed by a marker pattern, then zero padding.
+            let word = ((code as u64) << (64 - len as u32)) | (0xA5u64 << (56 - len as u32));
+            let mut buf = word.to_be_bytes().to_vec();
+            buf.extend_from_slice(&[0; 8]);
+            let mut br = BitReader::new(&buf, 8).unwrap();
+            assert_eq!(SCALEFACTOR.decode(&mut br), index as u32);
+            assert_eq!(br.position(), len as usize);
+        }
+    }
+
+    #[test]
+    fn every_spectral_codeword_gives_its_leaf() {
+        for (book, cb, kind) in spectral_books() {
             for (index, &(code, len)) in book.iter().enumerate() {
-                // Codeword followed by a marker pattern, then zero padding.
                 let word = ((code as u64) << (64 - len as u32)) | (0xA5u64 << (56 - len as u32));
-                let mut buf = word.to_be_bytes().to_vec();
-                buf.extend_from_slice(&[0; 8]);
-                let mut br = BitReader::new(&buf, 8).unwrap();
-                assert_eq!(cb.decode(&mut br), index as u32);
-                assert_eq!(br.position(), len as usize);
+                let e = cb.lookup(word);
+                assert_eq!(e, leaf(kind, index as u32, len as u32));
+                assert_eq!((e >> 5) & 31, len as u32);
+                let v = e >> VALUES_SHIFT;
+                let (values, signs): (Vec<u32>, bool) = match kind {
+                    Kind::QuadSigned | Kind::QuadUnsigned => (
+                        (0..4).map(|k| (v >> (2 * k)) & 3).collect(),
+                        matches!(kind, Kind::QuadUnsigned),
+                    ),
+                    Kind::PairSigned => (vec![v & 15, (v >> 4) & 15], false),
+                    Kind::PairUnsigned(_) => (vec![v & 31, (v >> 5) & 31], true),
+                    Kind::Index => (vec![], false),
+                };
+                let rebuilt = match kind {
+                    Kind::QuadSigned | Kind::QuadUnsigned => values[0] * 27 + values[1] * 9 + values[2] * 3 + values[3],
+                    Kind::PairSigned => values[0] * 9 + values[1],
+                    Kind::PairUnsigned(m) => values[0] * m + values[1],
+                    Kind::Index => u32::MAX,
+                };
+                assert_eq!(rebuilt, index as u32);
+                let nz = values.iter().filter(|&&x| x != 0).count() as u32;
+                assert_eq!(e & 31, len as u32 + if signs { nz } else { 0 });
             }
         }
     }
 
     #[test]
     fn every_table_entry_is_filled() {
-        for (_, cb) in all_books() {
+        assert!(SCALEFACTOR.table.iter().all(|&e| e != 0));
+        for (_, cb, _) in spectral_books() {
             assert!(cb.table.iter().all(|&e| e != 0));
         }
     }

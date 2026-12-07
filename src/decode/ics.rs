@@ -9,7 +9,7 @@
 
 use crate::bits::BitReader;
 use crate::error::{DecodeError, Unsupported};
-use crate::huffman::{SCALEFACTOR, SPECTRAL};
+use crate::huffman::{SCALEFACTOR, SPECTRAL, VALUES_SHIFT};
 use crate::tables::BandLayout;
 use crate::tables::generated::POW43;
 use crate::window::{WindowSequence, WindowShape};
@@ -457,48 +457,49 @@ fn dequantise(q: i32, gain: f32) -> f32 {
     // SAFETY: `a <= 8191 < POW43.len()` by the bound stated above, which every producer of `q`
     // enforces at parse time.
     let mag = unsafe { *POW43.get_unchecked(a) } * gain;
-    if q < 0 { -mag } else { mag }
+    // The sign of `q` copied onto the magnitude without a branch (signs are unpredictable).
+    f32::from_bits(mag.to_bits() ^ (q as u32 & 0x8000_0000))
 }
 
-/// Values of a 4-tuple codebook index (books 1 to 4): `idx = 27w + 9x + 3y + z`, minus `bias`.
-// Evaluated at compile time only: an out-of-range index is a build error.
-#[allow(clippy::indexing_slicing)]
-const fn unpack4(bias: i8) -> [[i8; 4]; 81] {
-    let mut t = [[0i8; 4]; 81];
-    let mut i = 0;
-    while i < 81 {
-        let v = i as i8;
-        t[i] = [v / 27 - bias, (v / 9) % 3 - bias, (v / 3) % 3 - bias, v % 3 - bias];
-        i += 1;
+/// Writes the four values of 4-tuple leaf `e` (books 1 to 4). For the unsigned books 3 and 4,
+/// `bits` starts with the codeword and its sign bits follow it, one per nonzero magnitude.
+#[inline(always)]
+fn quad<T>(t: &mut [T], e: u32, bits: u64, unsigned: bool, out: &impl Fn(i32) -> T) {
+    let mut s = bits << ((e >> 5) & 31);
+    for (k, d) in t.iter_mut().enumerate() {
+        let x = ((e >> (VALUES_SHIFT + 2 * k as u32)) & 3) as i32;
+        *d = out(if unsigned {
+            let nz = u32::from(x != 0);
+            let neg = -(((s >> 63) as i32) & nz as i32);
+            s <<= nz;
+            (x ^ neg) - neg
+        } else {
+            x - 1
+        });
     }
-    t
 }
 
-/// Values of a 2-tuple codebook index (books 5 to 11): `idx = m y + z`, minus `bias`.
-// Evaluated at compile time only.
-#[allow(clippy::indexing_slicing)]
-const fn unpack2<const N: usize>(m: i8, bias: i8) -> [[i8; 2]; N] {
-    let mut t = [[0i8; 2]; N];
-    let mut i = 0;
-    while i < N {
-        let v = i as i16;
-        t[i] = [(v / m as i16) as i8 - bias, (v % m as i16) as i8 - bias];
-        i += 1;
-    }
-    t
+/// The two magnitudes of an unsigned pair leaf (books 7 to 11) with the signs that follow the
+/// codeword in `bits`.
+#[inline(always)]
+fn pair_unsigned(e: u32, bits: u64) -> (i32, i32) {
+    let y = ((e >> VALUES_SHIFT) & 31) as i32;
+    let z = ((e >> (VALUES_SHIFT + 5)) & 31) as i32;
+    let mut s = bits << ((e >> 5) & 31);
+    let ny = u32::from(y != 0);
+    let negy = -(((s >> 63) as i32) & ny as i32);
+    s <<= ny;
+    let negz = -(((s >> 63) as i32) & i32::from(z != 0));
+    ((y ^ negy) - negy, (z ^ negz) - negz)
 }
-
-static UNPACK_SIGNED4: [[i8; 4]; 81] = unpack4(1);
-static UNPACK_UNSIGNED4: [[i8; 4]; 81] = unpack4(0);
-static UNPACK_SIGNED9: [[i8; 2]; 81] = unpack2::<81>(9, 4);
-static UNPACK_8: [[i8; 2]; 64] = unpack2::<64>(8, 0);
-static UNPACK_13: [[i8; 2]; 169] = unpack2::<169>(13, 0);
-static UNPACK_17: [[i8; 2]; 289] = unpack2::<289>(17, 0);
 
 /// Decodes the quantised values of one band of one window with spectral codebook `cb` (1..=11).
-/// `dst.len()` is a multiple of 4 (every band width is), so the 4- and 2-tuples tile it. Each
-/// codebook's index is below its unpack table's length by construction (the decoded index is a
-/// position in that codebook, whose length is the table's).
+/// `dst.len()` is a multiple of 4 (every band width is), so the 4- and 2-tuples tile it.
+///
+/// Every leaf describes its whole codeword (length, sign bits, values), so a codeword costs one
+/// table lookup and its sign bits come from the same 64-bit word. Two codewords of books 1 to 10
+/// fit in one word (at most 20 bits each with their signs, of at least 57 valid), so those books
+/// decode two codewords per load. Book 11 decodes one at a time because of its escapes.
 #[inline]
 fn decode_band<T: Copy>(
     br: &mut BitReader<'_>,
@@ -509,73 +510,79 @@ fn decode_band<T: Copy>(
     let Some(book) = SPECTRAL.get(usize::from(cb) - 1) else {
         return Ok(());
     };
-    let pair = |t: &mut [T], y: i32, z: i32| {
-        if let [a, b] = t {
-            *a = out(y);
-            *b = out(z);
-        }
-    };
+    let mut pos = br.pos();
     match cb {
-        1 | 2 => {
-            for t in dst.chunks_exact_mut(4) {
-                let v = UNPACK_SIGNED4
-                    .get(book.decode(br) as usize)
-                    .copied()
-                    .unwrap_or_default();
-                for (d, x) in t.iter_mut().zip(v) {
-                    *d = out(i32::from(x));
-                }
+        1..=4 => {
+            let unsigned = cb > 2;
+            let mut eights = dst.chunks_exact_mut(8);
+            for t in &mut eights {
+                let w = br.word_at(pos);
+                let e1 = book.lookup(w);
+                let w2 = w << (e1 & 31);
+                let e2 = book.lookup(w2);
+                pos += ((e1 & 31) + (e2 & 31)) as usize;
+                let (a, b) = t.split_at_mut(4);
+                quad(a, e1, w, unsigned, &out);
+                quad(b, e2, w2, unsigned, &out);
+            }
+            for t in eights.into_remainder().chunks_exact_mut(4) {
+                let w = br.word_at(pos);
+                let e = book.lookup(w);
+                pos += (e & 31) as usize;
+                quad(t, e, w, unsigned, &out);
             }
         },
-        3 | 4 => {
-            for t in dst.chunks_exact_mut(4) {
-                let v = UNPACK_UNSIGNED4
-                    .get(book.decode(br) as usize)
-                    .copied()
-                    .unwrap_or_default();
-                for (d, x) in t.iter_mut().zip(v) {
-                    let x = i32::from(x);
-                    *d = out(if x != 0 && br.bit() { -x } else { x });
+        5..=10 => {
+            let signed = cb < 7;
+            let pair = |t: &mut [T], e: u32, w: u64| {
+                let (y, z) = if signed {
+                    (
+                        ((e >> VALUES_SHIFT) & 15) as i32 - 4,
+                        ((e >> (VALUES_SHIFT + 4)) & 15) as i32 - 4,
+                    )
+                } else {
+                    pair_unsigned(e, w)
+                };
+                if let [a, b] = t {
+                    *a = out(y);
+                    *b = out(z);
                 }
-            }
-        },
-        5 | 6 => {
-            for t in dst.chunks_exact_mut(2) {
-                let v = UNPACK_SIGNED9
-                    .get(book.decode(br) as usize)
-                    .copied()
-                    .unwrap_or_default();
-                pair(t, i32::from(v[0]), i32::from(v[1]));
+            };
+            for t in dst.chunks_exact_mut(4) {
+                let w = br.word_at(pos);
+                let e1 = book.lookup(w);
+                let w2 = w << (e1 & 31);
+                let e2 = book.lookup(w2);
+                pos += ((e1 & 31) + (e2 & 31)) as usize;
+                let (a, b) = t.split_at_mut(2);
+                pair(a, e1, w);
+                pair(b, e2, w2);
             }
         },
         _ => {
-            let table: &[[i8; 2]] = match cb {
-                7 | 8 => &UNPACK_8,
-                9 | 10 => &UNPACK_13,
-                _ => &UNPACK_17,
-            };
             for t in dst.chunks_exact_mut(2) {
-                let v = table.get(book.decode(br) as usize).copied().unwrap_or_default();
-                let mut y = i32::from(v[0]);
-                let mut z = i32::from(v[1]);
-                if y != 0 && br.bit() {
-                    y = -y;
-                }
-                if z != 0 && br.bit() {
-                    z = -z;
-                }
-                if cb == ESC_HCB {
+                let w = br.word_at(pos);
+                let e = book.lookup(w);
+                pos += (e & 31) as usize;
+                let (mut y, mut z) = pair_unsigned(e, w);
+                if y.abs() == 16 || z.abs() == 16 {
+                    br.set_pos(pos);
                     if y.abs() == 16 {
                         y = y.signum() * read_escape(br)?;
                     }
                     if z.abs() == 16 {
                         z = z.signum() * read_escape(br)?;
                     }
+                    pos = br.pos();
                 }
-                pair(t, y, z);
+                if let [a, b] = t {
+                    *a = out(y);
+                    *b = out(z);
+                }
             }
         },
     }
+    br.set_pos(pos);
     Ok(())
 }
 

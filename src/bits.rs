@@ -39,13 +39,32 @@ impl<'a> BitReader<'a> {
 
     /// The next 64 bits, MSB first. Bits past the data are the padding.
     #[inline(always)]
-    #[allow(unsafe_code)]
     pub(crate) fn peek64(&self) -> u64 {
-        let byte = core::cmp::min(self.pos >> 3, self.max_byte);
+        self.word_at(self.pos)
+    }
+
+    /// The 64 bits from bit position `pos`, MSB first; at least 57 of them are valid. Any `pos` is
+    /// allowed: positions past the data read the padding or the last eight bytes.
+    #[inline(always)]
+    #[allow(unsafe_code)]
+    pub(crate) fn word_at(&self, pos: usize) -> u64 {
+        let byte = core::cmp::min(pos >> 3, self.max_byte);
         // SAFETY: `byte <= max_byte = buf.len() - PADDING` (checked in `new`), so the eight bytes
         // `byte..byte + 8` lie inside `buf`. `read_unaligned` has no alignment requirement.
         let word = unsafe { core::ptr::read_unaligned(self.buf.as_ptr().add(byte).cast::<[u8; 8]>()) };
-        u64::from_be_bytes(word) << (self.pos & 7)
+        u64::from_be_bytes(word) << (pos & 7)
+    }
+
+    /// Position in bits.
+    #[inline(always)]
+    pub(crate) fn pos(&self) -> usize {
+        self.pos
+    }
+
+    /// Moves to bit position `pos` (any value; see [`BitReader::word_at`]).
+    #[inline(always)]
+    pub(crate) fn set_pos(&mut self, pos: usize) {
+        self.pos = pos;
     }
 
     /// The next `n` bits (`1 <= n <= 32`) without consuming them.
