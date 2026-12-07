@@ -695,9 +695,15 @@ impl AacEncoder {
                 let mut s_half = 0.0f32;
                 let mut xa_max = 0.0f32;
                 for w in window..window + glen {
-                    for &a in f.xa.get(w * 128 + lo..w * 128 + hi).unwrap_or(&[]) {
-                        // sqrt|x| = (|x|^(3/4))^(2/3)
-                        s_half += crate::fmath::powf(a, 2.0 / 3.0);
+                    let r = w * 128 + lo..w * 128 + hi;
+                    for (&x, &a) in f
+                        .spec
+                        .get(r.clone())
+                        .unwrap_or(&[])
+                        .iter()
+                        .zip(f.xa.get(r).unwrap_or(&[]))
+                    {
+                        s_half += crate::fmath::sqrtf(x.abs());
                         xa_max = xa_max.max(a);
                     }
                 }
@@ -756,13 +762,41 @@ impl AacEncoder {
             }
             return offset;
         }
-        // Binary search for the smallest offset (finest quantisation) that fits.
-        let (mut lo, mut hi) = (-60i32, 160i32);
-        let start = self.last_offset.clamp(lo, hi);
+        // Smallest offset (finest quantisation) that fits: bracket it by steps growing from the
+        // previous frame's offset, then bisect.
+        let (min_off, max_off) = (-60i32, 160i32);
+        let start = self.last_offset.clamp(min_off, max_off);
+        let (mut lo, mut hi);
         if self.frame_bits(start) <= budget {
+            // Fits: walk down until it does not.
             hi = start;
+            let mut step = 2;
+            loop {
+                let next = (hi - step).max(min_off);
+                if next == hi {
+                    lo = hi;
+                    break;
+                }
+                if self.frame_bits(next) <= budget {
+                    hi = next;
+                    step *= 2;
+                } else {
+                    lo = next + 1;
+                    break;
+                }
+            }
         } else {
             lo = start + 1;
+            let mut step = 2;
+            loop {
+                let next = (lo - 1 + step).min(max_off);
+                if self.frame_bits(next) <= budget || next == max_off {
+                    hi = next;
+                    break;
+                }
+                lo = next + 1;
+                step *= 2;
+            }
         }
         while lo < hi {
             let mid = lo + (hi - lo) / 2;

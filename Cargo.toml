@@ -34,6 +34,10 @@ criterion = { version = "0.5", default-features = false }
 name = "decode"
 harness = false
 
+[[bench]]
+name = "encode"
+harness = false
+
 [lints.rust]
 missing_docs = "warn"
 # `unsafe` is denied by default and only allowed at explicitly annotated sites,

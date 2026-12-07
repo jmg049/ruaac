@@ -204,15 +204,16 @@ fn band(edges: &[u16], b: usize) -> (usize, usize) {
     }
 }
 
-/// Codebook candidates for a band with smallest book `min`: that pair, the next pair and the
-/// escape book.
+/// Codebook candidates for a band with smallest book `min`: that pair (and the escape book next
+/// to books 9 and 10). A larger book is rarely cheaper, and the section search may still merge a
+/// band into a neighbour's section of the same book only when the costs allow it.
 fn candidate_books(min: u8) -> &'static [u8] {
     match min {
         0 => &[0],
-        1 => &[1, 2, 3, 4, 11],
-        3 => &[3, 4, 5, 6, 11],
-        5 => &[5, 6, 7, 8, 11],
-        7 => &[7, 8, 9, 10, 11],
+        1 => &[1, 2],
+        3 => &[3, 4],
+        5 => &[5, 6],
+        7 => &[7, 8],
         9 => &[9, 10, 11],
         _ => &[11],
     }
