@@ -14,7 +14,11 @@ pub(super) fn ics_info_bits(f: &ChannelFrame) -> u32 {
 
 /// Bits of the per-band mid/side flags (the 2-bit `ms_mask_present` is counted by the caller).
 pub(super) fn ms_mask_bits(f: &ChannelFrame) -> u32 {
-    if ms_mode(f) == 1 { (f.num_groups * f.max_sfb) as u32 } else { 0 }
+    if ms_mode(f) == 1 {
+        (f.num_groups * f.max_sfb) as u32
+    } else {
+        0
+    }
 }
 
 /// `ms_mask_present`: 0 none, 1 per band, 2 all bands.
@@ -152,7 +156,9 @@ fn limit_differences(f: &mut ChannelFrame) -> bool {
     let mut changed = false;
     // Backward: a band may not be more than 60 below the next one.
     for k in (1..coded.len()).rev() {
-        let (Some(&a), Some(&b)) = (coded.get(k - 1), coded.get(k)) else { continue };
+        let (Some(&a), Some(&b)) = (coded.get(k - 1), coded.get(k)) else {
+            continue;
+        };
         let (sa, sb) = (f.sf.get(a).copied().unwrap_or(0), f.sf.get(b).copied().unwrap_or(0));
         if sb - sa > 60 {
             if let Some(v) = f.sf.get_mut(a) {
@@ -163,7 +169,9 @@ fn limit_differences(f: &mut ChannelFrame) -> bool {
     }
     // Forward: nor more than 60 below the previous one.
     for k in 1..coded.len() {
-        let (Some(&a), Some(&b)) = (coded.get(k - 1), coded.get(k)) else { continue };
+        let (Some(&a), Some(&b)) = (coded.get(k - 1), coded.get(k)) else {
+            continue;
+        };
         let (sa, sb) = (f.sf.get(a).copied().unwrap_or(0), f.sf.get(b).copied().unwrap_or(0));
         if sa - sb > 60 {
             if let Some(v) = f.sf.get_mut(b) {
@@ -257,7 +265,9 @@ fn choose_books(edges: &[u16], f: &mut ChannelFrame) {
             } else {
                 best.get(b - 1)
                     .map(|r| {
-                        r.iter().enumerate().fold((INF, 0u8), |acc, (cb, &v)| if v < acc.0 { (v, cb as u8) } else { acc })
+                        r.iter()
+                            .enumerate()
+                            .fold((INF, 0u8), |acc, (cb, &v)| if v < acc.0 { (v, cb as u8) } else { acc })
                     })
                     .unwrap_or((INF, 0))
             };
@@ -266,10 +276,21 @@ fn choose_books(edges: &[u16], f: &mut ChannelFrame) {
                 if c >= INF {
                     continue;
                 }
-                let cont = if b == 0 { INF } else { best.get(b - 1).and_then(|r| r.get(cb)).copied().unwrap_or(INF) };
+                let cont = if b == 0 {
+                    INF
+                } else {
+                    best.get(b - 1).and_then(|r| r.get(cb)).copied().unwrap_or(INF)
+                };
                 let new = prev_min.0.saturating_add(header);
-                let (v, src) = if cont <= new { (cont, cb as u8) } else { (new, prev_min.1) };
-                if let (Some(bv), Some(fv)) = (best.get_mut(b).and_then(|r| r.get_mut(cb)), from.get_mut(b).and_then(|r| r.get_mut(cb))) {
+                let (v, src) = if cont <= new {
+                    (cont, cb as u8)
+                } else {
+                    (new, prev_min.1)
+                };
+                if let (Some(bv), Some(fv)) = (
+                    best.get_mut(b).and_then(|r| r.get_mut(cb)),
+                    from.get_mut(b).and_then(|r| r.get_mut(cb)),
+                ) {
                     *bv = v.saturating_add(c);
                     *fv = src;
                 }
@@ -279,7 +300,12 @@ fn choose_books(edges: &[u16], f: &mut ChannelFrame) {
         if nb > 0 {
             let mut cb = best
                 .get(nb - 1)
-                .map(|r| r.iter().enumerate().fold((INF, 0u8), |acc, (c, &v)| if v < acc.0 { (v, c as u8) } else { acc }).1)
+                .map(|r| {
+                    r.iter()
+                        .enumerate()
+                        .fold((INF, 0u8), |acc, (c, &v)| if v < acc.0 { (v, c as u8) } else { acc })
+                        .1
+                })
                 .unwrap_or(0);
             for b in (0..nb).rev() {
                 if let Some(v) = f.book.get_mut(g * 16 + b) {
@@ -406,7 +432,25 @@ pub(super) fn write_ics(w: &mut BitWriter, f: &ChannelFrame, bands: &BandLayout,
             prev = s;
         }
     }
-    w.write(0, 3); // pulse_data_present, tns_data_present, gain_control_data_present
+    w.write(0, 1); // pulse_data_present
+    match &f.tns {
+        Some(t) => {
+            w.bit(true);
+            w.write(1, 2); // n_filt
+            w.write(1, 1); // coef_res: 4 bits
+            w.write(u32::from(t.length), 6);
+            w.write(u32::from(t.order), 5);
+            if t.order > 0 {
+                w.write(0, 1); // direction: upward
+                w.write(0, 1); // coef_compress
+                for &c in t.coef.iter().take(usize::from(t.order)) {
+                    w.write((c as u32) & 0xF, 4);
+                }
+            }
+        },
+        None => w.bit(false),
+    }
+    w.write(0, 1); // gain_control_data_present
     // spectral_data
     let mut window = 0usize;
     for g in 0..f.num_groups {

@@ -29,8 +29,10 @@ fn main() -> Result<(), BoxError> {
         None => options.bitrate(bitrate.parse()?),
     };
     let bytes = std::fs::read(input)?;
-    let samples: Vec<f32> =
-        bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+    let samples: Vec<f32> = bytes
+        .chunks_exact(4)
+        .filter_map(|b| b.try_into().ok().map(f32::from_le_bytes))
+        .collect();
     let frames = samples.len() / channels;
 
     let mut encoder = AacEncoder::new(&options)?;
@@ -40,7 +42,8 @@ fn main() -> Result<(), BoxError> {
     let mut file = std::io::BufWriter::new(std::fs::File::create(output)?);
     let mut write_adts = |au: &[u8]| -> std::io::Result<()> {
         let len = au.len() as u64 + 7;
-        let header: u64 = (0xFFF << 44) | (1 << 40) | (1 << 38) | (index << 34) | (chan << 30) | (len << 13) | (0x7FF << 2);
+        let header: u64 =
+            (0xFFF << 44) | (1 << 40) | (1 << 38) | (index << 34) | (chan << 30) | (len << 13) | (0x7FF << 2);
         file.write_all(&header.to_be_bytes()[1..])?;
         file.write_all(au)
     };

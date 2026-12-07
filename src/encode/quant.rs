@@ -88,8 +88,14 @@ fn tuple_index(cb: u8, t: &[i32]) -> (usize, u32) {
             ((w.abs() * 27 + x.abs() * 9 + y.abs() * 3 + z.abs()) as usize, signs)
         },
         (5 | 6, [y, z]) => (((y + 4) * 9 + (z + 4)) as usize, 0),
-        (7 | 8, [y, z]) => ((y.abs() * 8 + z.abs()) as usize, u32::from(*y != 0) + u32::from(*z != 0)),
-        (9 | 10, [y, z]) => ((y.abs() * 13 + z.abs()) as usize, u32::from(*y != 0) + u32::from(*z != 0)),
+        (7 | 8, [y, z]) => (
+            (y.abs() * 8 + z.abs()) as usize,
+            u32::from(*y != 0) + u32::from(*z != 0),
+        ),
+        (9 | 10, [y, z]) => (
+            (y.abs() * 13 + z.abs()) as usize,
+            u32::from(*y != 0) + u32::from(*z != 0),
+        ),
         (_, [y, z]) => {
             let (ay, az) = (y.abs(), z.abs());
             let extra = u32::from(*y != 0) + u32::from(*z != 0) + escape_bits(ay) + escape_bits(az);
@@ -165,12 +171,17 @@ pub(crate) fn write_band(w: &mut BitWriter, cb: u8, q: &[i32]) {
 /// Bits of the scalefactor codeword for a difference `d` (`-60..=60`).
 #[inline]
 pub(crate) fn sf_bits(d: i32) -> u32 {
-    data::SCALEFACTOR.get((d + 60).clamp(0, 120) as usize).map_or(19, |&(_, l)| u32::from(l))
+    data::SCALEFACTOR
+        .get((d + 60).clamp(0, 120) as usize)
+        .map_or(19, |&(_, l)| u32::from(l))
 }
 
 /// Writes the scalefactor codeword for a difference `d` (`-60..=60`).
 pub(crate) fn write_sf(w: &mut BitWriter, d: i32) {
-    let (code, len) = data::SCALEFACTOR.get((d + 60).clamp(0, 120) as usize).copied().unwrap_or((0, 1));
+    let (code, len) = data::SCALEFACTOR
+        .get((d + 60).clamp(0, 120) as usize)
+        .copied()
+        .unwrap_or((0, 1));
     w.write(code, u32::from(len));
 }
 
@@ -205,5 +216,44 @@ mod tests {
             assert_eq!(w.len_bits() as u32, band_bits(cb, &q), "book {cb}");
         }
         let _ = (BitReader::new(&[0; PADDING], 0), INF);
+    }
+}
+
+#[cfg(test)]
+mod noise_model {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn predicted_noise_matches_actual() {
+        let steps = StepTable::new();
+        let mut s = 7u32;
+        let x: Vec<f32> = (0..64)
+            .map(|_| {
+                s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((s >> 8) as f32 / 16777216.0 - 0.5) * 2e5
+            })
+            .collect();
+        let xa: Vec<f32> = x.iter().map(|v| v.abs().powf(0.75)).collect();
+        let s_half: f32 = x.iter().map(|v| v.abs().sqrt()).sum();
+        let e: f32 = x.iter().map(|v| v * v).sum();
+        for sf in [100, 120, 140, 160, 180] {
+            let mut q = [0i32; 64];
+            quantise(&x, &xa, steps.inv(sf), &mut q);
+            let d: f32 = x
+                .iter()
+                .zip(&q)
+                .map(|(v, &qq)| {
+                    let r =
+                        (qq.abs() as f32).powf(4.0 / 3.0) * 2f32.powf((sf as f32 - 100.0) / 4.0) * qq.signum() as f32;
+                    (v - r).powi(2)
+                })
+                .sum();
+            let pred = 4.0 / 27.0 * 2f32.powf(0.375 * (sf as f32 - 100.0)) * s_half;
+            std::eprintln!(
+                "sf {sf}: actual {d:e} predicted {pred:e} energy {e:e} max q {}",
+                q.iter().map(|v| v.abs()).max().unwrap()
+            );
+        }
     }
 }

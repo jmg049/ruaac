@@ -8,7 +8,7 @@
 
 mod ics;
 mod synth;
-mod tools;
+pub(crate) mod tools;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;

@@ -437,7 +437,12 @@ pub fn read_wav(path: &Path) -> (usize, Vec<f32>) {
 
 /// Encodes planar input (channel `c` at `pcm[c * frames..]`) with ruaac. Returns the config and
 /// the access units.
-pub fn ruaac_encode(pcm: &[f32], channels: usize, frames: usize, options: &ruaac::EncoderOptions) -> (AudioSpecificConfig, Vec<Vec<u8>>, u64) {
+pub fn ruaac_encode(
+    pcm: &[f32],
+    channels: usize,
+    frames: usize,
+    options: &ruaac::EncoderOptions,
+) -> (AudioSpecificConfig, Vec<Vec<u8>>, u64) {
     let mut enc = ruaac::AacEncoder::new(options).unwrap();
     let mut aus = Vec::new();
     let mut au = Vec::new();
@@ -501,5 +506,8 @@ pub fn ffmpeg_read(path: &Path, extra: &[&str]) -> Vec<f32> {
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    out.stdout.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
+    out.stdout
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect()
 }

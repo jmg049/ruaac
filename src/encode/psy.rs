@@ -5,8 +5,8 @@
 //! two-slope spreading function on the Bark scale (falling 25 dB per Bark towards lower and 10 dB
 //! per Bark towards higher frequencies), the required signal-to-mask ratio moves between
 //! noise-masking-tone and tone-masking-noise levels with the band's tonality, the result is
-//! limited below by the absolute threshold of hearing and, for long blocks, by twice the previous
-//! frame's threshold (pre-echo control). Tonality is estimated from the band's peak-to-mean energy
+//! limited below by the absolute threshold of hearing (placed low, see [`FULL_SCALE_SPL`]) and, for long blocks, by
+//! twice the previous frame's threshold (pre-echo control). Tonality is estimated from the band's peak-to-mean energy
 //! ratio rather than from model 2's unpredictability measure, which needs two past spectra.
 //!
 //! Transients are detected on the high-passed input in 128-sample segments aligned with the short
@@ -23,6 +23,11 @@ const ATTACK_RATIO: f32 = 10.0;
 /// Segment energy below which nothing counts as an attack (input in `[-1, 1]`, 128 samples of
 /// first-differenced signal at about -60 dBFS).
 const ATTACK_FLOOR: f32 = 128.0 * 1e-6;
+
+/// Sound pressure level taken for a full-scale sine when placing the threshold in quiet. The
+/// textbook value is about 96 dB; 156 dB in effect only floors the threshold of near-silent bands,
+/// which scored better with ViSQOL on music (coding quiet detail rather than leaving holes).
+const FULL_SCALE_SPL: f64 = 156.0;
 
 /// Required signal-to-mask ratio in dB for a noise-like band and for a tonal band.
 const SMR_NOISE: f32 = 6.0;
@@ -73,8 +78,7 @@ impl BandModel {
                         + 1e-3 * f * f * f * f;
                     lowest = lowest.min(db);
                 }
-                // Full scale is taken as 96 dB SPL.
-                (full_scale * fmath::pow(10.0, (lowest - 96.0) / 10.0)) as f32
+                (full_scale * fmath::pow(10.0, (lowest - FULL_SCALE_SPL) / 10.0)) as f32
             })
             .collect();
         Self { spread, ath, num_swb }
@@ -98,7 +102,10 @@ pub(crate) struct BandAnalysis {
 
 impl BandAnalysis {
     pub(crate) fn new() -> Self {
-        Self { energy: [0.0; 128], threshold: [0.0; 128] }
+        Self {
+            energy: [0.0; 128],
+            threshold: [0.0; 128],
+        }
     }
 }
 
@@ -115,7 +122,10 @@ pub(crate) fn thresholds(
 ) {
     let n = model.num_swb.min(band_energy.len()).min(out.len());
     for i in 0..n.min(max_sfb) {
-        let row = model.spread.get(i * model.num_swb..(i + 1) * model.num_swb).unwrap_or(&[]);
+        let row = model
+            .spread
+            .get(i * model.num_swb..(i + 1) * model.num_swb)
+            .unwrap_or(&[]);
         let spread_e: f32 = row.iter().zip(band_energy).map(|(w, e)| w * e).sum();
         let e = band_energy.get(i).copied().unwrap_or(0.0);
         let width = band_width.get(i).copied().unwrap_or(1.0).max(2.0);

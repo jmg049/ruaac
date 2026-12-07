@@ -10,6 +10,7 @@
 mod channel;
 mod psy;
 mod quant;
+mod tns;
 
 use alloc::boxed::Box;
 use alloc::vec;
@@ -63,7 +64,12 @@ impl EncoderOptions {
     #[must_use]
     pub fn new(sample_rate: u32, channels: usize) -> Self {
         let full = if channels >= 6 { channels - 1 } else { channels };
-        Self { sample_rate, channels, rate: RateControl::Bitrate(64_000 * full as u32), bandwidth: None }
+        Self {
+            sample_rate,
+            channels,
+            rate: RateControl::Bitrate(64_000 * full as u32),
+            bandwidth: None,
+        }
     }
 
     /// Constant average bit rate in bits per second.
@@ -113,6 +119,8 @@ struct ChannelFrame {
     ms: [bool; 128],
     /// Bits of section data, scalefactors and spectral data at the last quantisation.
     payload_bits: u32,
+    /// TNS filter of this frame (long windows only).
+    tns: Option<tns::TnsFilter>,
     /// Pre-echo control: thresholds of the previous long frame.
     prev_threshold: [f32; 64],
     prev_long: bool,
@@ -136,6 +144,7 @@ impl ChannelFrame {
             book: [0; 128],
             ms: [false; 128],
             payload_bits: 0,
+            tns: None,
             prev_threshold: [0.0; 64],
             prev_long: false,
         }
@@ -227,7 +236,9 @@ impl AacEncoder {
         };
         let config = AudioSpecificConfig::lc(options.sample_rate, channel_configuration)
             .map_err(|_| EncodeError::InvalidSampleRate)?;
-        let bands = BAND_LAYOUTS.get(config.table_index).ok_or(EncodeError::InvalidSampleRate)?;
+        let bands = BAND_LAYOUTS
+            .get(config.table_index)
+            .ok_or(EncodeError::InvalidSampleRate)?;
         let layout = config.layout.as_ref().ok_or(EncodeError::InvalidChannels)?;
         let elements: Vec<(ElementKind, usize)> = layout.slots.iter().map(|s| (s.kind, s.channel)).collect();
         let lfe_count = elements.iter().filter(|e| e.0 == ElementKind::Lfe).count();
@@ -249,7 +260,10 @@ impl AacEncoder {
                 (max_bits, 16_000 + 16_000 * u32::from(q))
             },
         };
-        let bandwidth = options.bandwidth.unwrap_or_else(|| default_bandwidth(per_channel_rate)).min(sr / 2);
+        let bandwidth = options
+            .bandwidth
+            .unwrap_or_else(|| default_bandwidth(per_channel_rate))
+            .min(sr / 2);
         let band_limit = |edges: &[u16], bins: u32| {
             edges
                 .iter()
@@ -259,7 +273,12 @@ impl AacEncoder {
         };
         let max_sfb_long = band_limit(bands.long, 1024);
         let max_sfb_short = band_limit(bands.short, 128);
-        let max_sfb_lfe = bands.long.iter().position(|&e| u64::from(e) * u64::from(sr) / 2048 >= 240).unwrap_or(1).max(1);
+        let max_sfb_lfe = bands
+            .long
+            .iter()
+            .position(|&e| u64::from(e) * u64::from(sr) / 2048 >= 240)
+            .unwrap_or(1)
+            .max(1);
 
         let mut mdct = Box::new(Imdct::new());
         let (fs_long, fs_short) = full_scale_energy(&mut mdct);
@@ -444,7 +463,9 @@ impl AacEncoder {
             let mut attack: Option<usize> = None;
             let mut short_now = false;
             for c in first..first + count {
-                let Some(state) = self.channels.get_mut(c) else { continue };
+                let Some(state) = self.channels.get_mut(c) else {
+                    continue;
+                };
                 short_now |= state.next_short.is_some();
                 let a = state.detector.attack(state.buf.get(1472..2624).unwrap_or(&[]));
                 if kind != ElementKind::Lfe {
@@ -455,7 +476,9 @@ impl AacEncoder {
                 }
             }
             for c in first..first + count {
-                let Some(state) = self.channels.get_mut(c) else { continue };
+                let Some(state) = self.channels.get_mut(c) else {
+                    continue;
+                };
                 let prev = state.prev_seq;
                 let short_next = attack.is_some();
                 let seq = if kind == ElementKind::Lfe {
@@ -475,7 +498,11 @@ impl AacEncoder {
                 if seq == WindowSequence::LongStart && state.next_short.is_none() {
                     state.next_short = Some(0);
                 }
-                if seq == WindowSequence::EightShort && state.next_short.is_none() && prev == WindowSequence::EightShort && short_next {
+                if seq == WindowSequence::EightShort
+                    && state.next_short.is_none()
+                    && prev == WindowSequence::EightShort
+                    && short_next
+                {
                     state.next_short = Some(0);
                 }
                 state.prev_seq = seq;
@@ -489,9 +516,19 @@ impl AacEncoder {
                 } else {
                     f.num_groups = 1;
                     f.group_len = [1, 0, 0, 0, 0, 0, 0, 0];
-                    f.max_sfb = if kind == ElementKind::Lfe { self.max_sfb_lfe } else { self.max_sfb_long };
+                    f.max_sfb = if kind == ElementKind::Lfe {
+                        self.max_sfb_lfe
+                    } else {
+                        self.max_sfb_long
+                    };
                 }
                 transform(&mut self.mdct, &state.buf, f);
+                f.tns = if seq == WindowSequence::EightShort || kind == ElementKind::Lfe {
+                    None
+                } else {
+                    let limit = usize::from(self.bands.tns_max_long).min(f.max_sfb);
+                    tns::analyse(&mut f.spec, self.bands.long, limit, self.config.sample_rate)
+                };
             }
         }
         for c in 0..self.channels.len() {
@@ -521,7 +558,9 @@ impl AacEncoder {
             let mut peak = [0.0f32; 64];
             let mut width = [0.0f32; 64];
             for (b, e) in edges.windows(2).enumerate().take(model.num_swb) {
-                let (Some(&lo), Some(&hi)) = (e.first(), e.last()) else { continue };
+                let (Some(&lo), Some(&hi)) = (e.first(), e.last()) else {
+                    continue;
+                };
                 let (lo, hi) = (usize::from(lo), usize::from(hi));
                 let (mut en, mut pk) = (0.0f32, 0.0f32);
                 for w in window..window + glen {
@@ -563,7 +602,9 @@ impl AacEncoder {
     /// used when its estimated perceptual entropy is lower than that of left/right.
     fn mid_side(&mut self, first: usize) {
         let (a, b) = self.channels.split_at_mut(first + 1);
-        let (Some(l), Some(r)) = (a.last_mut(), b.first_mut()) else { return };
+        let (Some(l), Some(r)) = (a.last_mut(), b.first_mut()) else {
+            return;
+        };
         let (l, r) = (&mut l.frame, &mut r.frame);
         let short = l.is_short();
         let edges = psy::layout_edges(self.bands, short);
@@ -572,21 +613,35 @@ impl AacEncoder {
             let glen = usize::from(l.group_len.get(g).copied().unwrap_or(0));
             for (sfb, e) in edges.windows(2).enumerate().take(l.max_sfb) {
                 let i = g * 16 + sfb;
-                let (Some(&lo), Some(&hi)) = (e.first(), e.last()) else { continue };
+                let (Some(&lo), Some(&hi)) = (e.first(), e.last()) else {
+                    continue;
+                };
                 let (lo, hi) = (usize::from(lo), usize::from(hi));
-                let (el, er) = (l.analysis.energy.get(i).copied().unwrap_or(0.0), r.analysis.energy.get(i).copied().unwrap_or(0.0));
-                let (tl, tr) = (l.analysis.threshold.get(i).copied().unwrap_or(1.0), r.analysis.threshold.get(i).copied().unwrap_or(1.0));
+                let (el, er) = (
+                    l.analysis.energy.get(i).copied().unwrap_or(0.0),
+                    r.analysis.energy.get(i).copied().unwrap_or(0.0),
+                );
+                let (tl, tr) = (
+                    l.analysis.threshold.get(i).copied().unwrap_or(1.0),
+                    r.analysis.threshold.get(i).copied().unwrap_or(1.0),
+                );
                 let (mut em, mut es) = (0.0f32, 0.0f32);
                 for w in window..window + glen {
                     let range = w * 128 + lo..w * 128 + hi;
-                    for (&x, &y) in l.spec.get(range.clone()).unwrap_or(&[]).iter().zip(r.spec.get(range).unwrap_or(&[])) {
+                    for (&x, &y) in l
+                        .spec
+                        .get(range.clone())
+                        .unwrap_or(&[])
+                        .iter()
+                        .zip(r.spec.get(range).unwrap_or(&[]))
+                    {
                         let m = 0.5 * (x + y);
                         let s = 0.5 * (x - y);
                         em += m * m;
                         es += s * s;
                     }
                 }
-                let tm = tl.min(tr) * 0.25;
+                let tm = tl.min(tr) * 0.5;
                 let pe = |e: f32, t: f32| if e > t { crate::fmath::log2f(e / t) } else { 0.0 };
                 let use_ms = pe(em, tm) + pe(es, tm) < pe(el, tl) + pe(er, tr);
                 if let Some(m) = l.ms_used_mut(i) {
@@ -633,7 +688,9 @@ impl AacEncoder {
             let glen = usize::from(f.group_len.get(g).copied().unwrap_or(0));
             for (sfb, e) in edges.windows(2).enumerate().take(f.max_sfb) {
                 let i = g * 16 + sfb;
-                let (Some(&lo), Some(&hi)) = (e.first(), e.last()) else { continue };
+                let (Some(&lo), Some(&hi)) = (e.first(), e.last()) else {
+                    continue;
+                };
                 let (lo, hi) = (usize::from(lo), usize::from(hi));
                 let mut s_half = 0.0f32;
                 let mut xa_max = 0.0f32;
@@ -646,7 +703,7 @@ impl AacEncoder {
                 }
                 let energy = f.analysis.energy.get(i).copied().unwrap_or(0.0);
                 let thr = f.analysis.threshold.get(i).copied().unwrap_or(0.0).max(1e-9);
-                let masked = energy <= thr || s_half <= 0.0;
+                let masked = energy <= 0.0 || s_half <= 0.0;
                 let base = if masked {
                     255
                 } else {
@@ -654,7 +711,9 @@ impl AacEncoder {
                     s.clamp(0.0, 255.0) as i32
                 };
                 let min_sf = if xa_max > 0.0 {
-                    (100.0 + crate::fmath::log2f(xa_max / 8190.0) / 0.1875).ceil().clamp(0.0, 255.0) as i32
+                    (100.0 + crate::fmath::log2f(xa_max / 8190.0) / 0.1875)
+                        .ceil()
+                        .clamp(0.0, 255.0) as i32
                 } else {
                     0
                 };
@@ -713,6 +772,8 @@ impl AacEncoder {
                 lo = mid + 1;
             }
         }
+        // Leave every channel quantised at the chosen offset (the search's last evaluation may
+        // have been another one).
         if self.frame_bits(hi) > budget {
             // Even the coarsest offset does not fit: drop the upper bands until it does.
             let mut cut = 0;
@@ -743,10 +804,13 @@ impl AacEncoder {
                 }
             }
             for c in first..first + count {
-                let Some(state) = self.channels.get_mut(c) else { continue };
+                let Some(state) = self.channels.get_mut(c) else {
+                    continue;
+                };
                 quantise_channel(&self.steps, self.bands, &mut state.frame, offset, &mut self.scratch);
                 let f = &state.frame;
                 bits += 8 + 3; // global gain, pulse, tns, gain control flags
+                bits += f.tns.map_or(0, |t| t.bits());
                 if kind != ElementKind::Cpe {
                     bits += ics_info_bits(f);
                 }
@@ -772,7 +836,9 @@ impl AacEncoder {
                 *t += 1;
             }
             if kind == ElementKind::Cpe {
-                let (Some(l), Some(r)) = (self.channels.get(first), self.channels.get(first + 1)) else { continue };
+                let (Some(l), Some(r)) = (self.channels.get(first), self.channels.get(first + 1)) else {
+                    continue;
+                };
                 w.bit(true); // common_window
                 write_ics_info(w, &l.frame);
                 write_ms_mask(w, &l.frame);
@@ -813,12 +879,14 @@ impl AacEncoder {
     }
 }
 
-/// Default audio bandwidth for a bit rate per channel.
+/// Default audio bandwidth for a bit rate per channel (chosen by ViSQOL scores on music: wide
+/// bandwidth scored better than the narrower cut-offs encoders often use at low rates).
 fn default_bandwidth(per_channel: u32) -> u32 {
     match per_channel {
-        0..=24_000 => 6_000,
-        24_001..=40_000 => 10_000 + (per_channel - 24_000) / 4,
-        40_001..=64_000 => 14_000 + (per_channel - 40_000) / 8,
+        0..=16_000 => 7_000,
+        16_001..=24_000 => 10_000 + (per_channel - 16_000) / 4,
+        24_001..=32_000 => 12_000 + (per_channel - 24_000) / 2,
+        32_001..=48_000 => 16_000 + (per_channel - 32_000) * 3 / 16,
         _ => 20_000,
     }
 }
@@ -851,12 +919,20 @@ fn full_scale_energy(mdct: &mut Imdct) -> (f64, f64) {
 
 fn window_long(n: usize) -> f32 {
     let t = &crate::tables::generated::SINE_LONG;
-    if n < 1024 { t.get(n).copied().unwrap_or(0.0) } else { t.get(2047 - n).copied().unwrap_or(0.0) }
+    if n < 1024 {
+        t.get(n).copied().unwrap_or(0.0)
+    } else {
+        t.get(2047 - n).copied().unwrap_or(0.0)
+    }
 }
 
 fn window_short(n: usize) -> f32 {
     let t = &crate::tables::generated::SINE_SHORT;
-    if n < 128 { t.get(n).copied().unwrap_or(0.0) } else { t.get(255 - n).copied().unwrap_or(0.0) }
+    if n < 128 {
+        t.get(n).copied().unwrap_or(0.0)
+    } else {
+        t.get(255 - n).copied().unwrap_or(0.0)
+    }
 }
 
 /// Windows the block `[0, 2048)` of `buf` by the frame's sequence (sine windows throughout) and

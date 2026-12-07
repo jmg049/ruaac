@@ -211,7 +211,7 @@ pub(crate) fn tns(ics: &mut Ics) {
 
 /// Converts reflection coefficients to direct-form LPC coefficients `a[1..=order]` (`a[0] = 1`
 /// is implied).
-fn lpc_from_reflection(k: &[f32; 12], order: usize) -> [f32; 12] {
+pub(crate) fn lpc_from_reflection(k: &[f32; 12], order: usize) -> [f32; 12] {
     let mut a = [0.0f32; 13];
     a[0] = 1.0;
     let mut b = [0.0f32; 13];
