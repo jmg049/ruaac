@@ -141,21 +141,26 @@ about 135 dB SNR. `cargo test` runs these comparisons when ffmpeg is installed.
 
 ## Performance
 
-Ten minutes of stereo 44.1 kHz AAC-LC at 128 kb/s (25 841 access units), decoded from memory on
-one core, against ffmpeg 8's native decoder on the same file, runs interleaved on a shared
-machine (median and interquartile range of 15 runs each):
+Ten minutes of AAC-LC at 44.1 kHz (25 841 access units), decoded on one core of an i7-13700KF
+against ffmpeg 9's native decoder, eleven interleaved runs each, median (interquartile range).
+"Decode only" is the decode loop from memory: ruaac's `examples/decode_adts`, and libavcodec's
+`aac` decoder called in-process with one thread on packets read beforehand. "Process" is the whole
+command, file reading included; the ffmpeg command line runs demuxing, decoding and output in
+threads of their own even with `-threads 1`.
 
-| Decoder | Median | IQR | CPU time |
-|---|---|---|---|
-| ruaac (`examples/decode_adts`, including reading the file) | 269 ms | 267-278 ms | 265 ms |
-| `ffmpeg -threads 1 -i f.aac -f f32le /dev/null` | 293 ms | 282-338 ms | about 610 ms |
-| `ffmpeg -threads 1 -i f.aac -f null -` | 282 ms | 267-319 ms | about 600 ms |
+| Stream | ruaac decode only | libavcodec decode only | ruaac process | `ffmpeg -threads 1` | `ffmpeg` default threads |
+|---|---|---|---|---|---|
+| stereo 128 kb/s | 115 ms (112-121) | 181 ms (180-183) | 126 ms | 316 ms | 354 ms |
+| stereo 256 kb/s | 171 ms (165-247) | 250 ms (249-254) | 182 ms | 426 ms | 434 ms |
+| 5.1 384 kb/s | 298 ms (297-305) | 438 ms (436-442) | 308 ms | 595 ms | 606 ms |
 
-ruaac matches ffmpeg's wall time on one thread while using less than half its CPU time (ffmpeg
-runs demuxing and output in threads of their own); Python's AAC readers (`torchaudio`, `pydub`,
-`audioread`) all go through ffmpeg. The IMDCT uses AVX when the CPU has it, chosen at run time,
-with results identical to the baseline build. `cargo bench --bench decode` repeats the
-comparison with Criterion.
+ruaac decodes 1.5 times as fast as libavcodec's decoder and 2 to 2.5 times as fast as the ffmpeg
+command line. The spectral decoder reads each Huffman codeword with one table lookup that carries
+its values, sign count and lengths, two codewords per refill of a register bit cache, and
+dequantises through rows of `|q|^(4/3)` with sign masks. The IMDCT has an AVX2 and FMA kernel
+(an AVX build and a baseline build otherwise), chosen at run time; the FMA kernel agrees with the
+baseline to float rounding. Python's AAC readers (`torchaudio`, `pydub`, `audioread`) all go
+through ffmpeg. `cargo bench --bench decode` repeats the comparison with Criterion.
 
 ## Patents
 
