@@ -4,8 +4,11 @@
 use super::ChannelFrame;
 use super::psy::{BandModel, layout_edges};
 
-/// Largest noise-to-energy ratio allowed in a coded band (-3 dB).
+/// Largest noise-to-energy ratio allowed in a coded band (-3 dB), up to offset
+/// [`HOLE_RELAX_OFFSET`]; above it the cap grows with the allowance, so a frame that cannot fit
+/// with every band coded lets its least audible bands go before upper bands are cut.
 const HOLE_SNR: f32 = 0.5;
+const HOLE_RELAX_OFFSET: i32 = 8;
 /// Perceptual noise substitution: a long-window band from this frequency up, at least this flat
 /// (white noise gives about 0.28), whose allowed noise is at least this fraction of its energy,
 /// is sent as noise of its energy instead of coded values.
@@ -76,6 +79,7 @@ pub(super) fn quantise_channel(
     // band's masking threshold scaled by the offset (noise power grows by 2^(3/8) per step). A
     // band whose whole energy is within that allowance is left out.
     let allow = crate::fmath::exp2f(0.375 * offset as f32);
+    let hole_snr = HOLE_SNR * crate::fmath::exp2f(0.375 * (offset - HOLE_RELAX_OFFSET).max(0) as f32);
     let mut window = 0usize;
     for g in 0..f.num_groups {
         let glen = usize::from(f.group_len.get(g).copied().unwrap_or(0));
@@ -88,7 +92,7 @@ pub(super) fn quantise_channel(
             // The allowed noise never exceeds half the band's energy: a band above the threshold
             // in quiet is coded, however coarsely, rather than left as a hole.
             let wanted = f.analysis.threshold.get(i).copied().unwrap_or(0.0) * allow * weight;
-            let target = wanted.min(energy * HOLE_SNR);
+            let target = wanted.min(energy * hole_snr);
             let (lo_edge, _) = band(edges, b);
             let pns = !f.is_short()
                 && lo_edge * sample_rate as usize / 2048 >= PNS_START_HZ
