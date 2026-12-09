@@ -118,12 +118,19 @@ struct ChannelFrame {
     sf: [i32; 128],
     q: [i32; 1024],
     book: [u8; 128],
-    /// Mid/side flag per band (first channel of a pair only).
+    /// Mid/side flag per band (written from the first channel of a pair; the second holds a copy).
     ms: [bool; 128],
+    /// Bands coded as noise (PNS) and their energies (`2 log2` of the band energy).
+    noise: [bool; 128],
+    noise_nrg: [i32; 128],
     /// Bits of section data, scalefactors and spectral data at the last quantisation.
     payload_bits: u32,
     /// TNS filter of this frame (long windows only).
     tns: Option<tns::TnsFilter>,
+    /// Distortions already measured this frame: `(scalefactor, distortion)` per band, a ring of
+    /// `memo_len` entries.
+    memo: [[(i16, f32); 6]; 128],
+    memo_len: [u8; 128],
     /// Pre-echo control: thresholds of the previous long frame.
     prev_threshold: [f32; 64],
     prev_long: bool,
@@ -146,8 +153,12 @@ impl ChannelFrame {
             q: [0; 1024],
             book: [0; 128],
             ms: [false; 128],
+            noise: [false; 128],
+            noise_nrg: [0; 128],
             payload_bits: 0,
             tns: None,
+            memo: [[(0, 0.0); 6]; 128],
+            memo_len: [0; 128],
             prev_threshold: [0.0; 64],
             prev_long: false,
         }
@@ -198,6 +209,9 @@ pub struct AacEncoder {
     reservoir_max: i64,
     /// Offset of the previous frame, the search's starting point.
     last_offset: i32,
+    /// Running input peak, and the factor it puts on the threshold in quiet.
+    peak: f32,
+    ath_scale: f32,
     frames_in: u64,
     samples_in: u64,
     units_out: u64,
@@ -313,6 +327,8 @@ impl AacEncoder {
             reservoir: 0,
             reservoir_max,
             last_offset: 0,
+            peak: 0.0,
+            ath_scale: 1.0,
             frames_in: 0,
             samples_in: 0,
             units_out: 0,
@@ -464,6 +480,15 @@ impl AacEncoder {
 
     /// Block switching, windowing, MDCT and the psychoacoustic model for every channel.
     fn analyse(&mut self) {
+        // Running peak of the input (new samples and look-ahead) for the threshold in quiet.
+        let mut peak = self.peak * psy::PEAK_DECAY;
+        for state in &self.channels {
+            for &x in state.buf.get(1024..).unwrap_or(&[]) {
+                peak = peak.max(x.abs());
+            }
+        }
+        self.peak = peak;
+        self.ath_scale = (peak * peak).clamp(psy::ATH_MAX_LOWERING, 1.0);
         // Block switching is decided per element so that a channel pair shares its windows.
         let elements = self.elements.clone();
         for &(kind, first) in &elements {
@@ -559,6 +584,7 @@ impl AacEncoder {
         let short = f.is_short();
         let edges = psy::layout_edges(self.bands, short);
         let model = if short { &self.short_model } else { &self.long_model };
+        let ath_scale = self.ath_scale;
         let mut window = 0usize;
         for g in 0..f.num_groups {
             let glen = usize::from(f.group_len.get(g).copied().unwrap_or(0));
@@ -570,21 +596,38 @@ impl AacEncoder {
                     continue;
                 };
                 let (lo, hi) = (usize::from(lo), usize::from(hi));
-                let (mut en, mut pk) = (0.0f32, 0.0f32);
+                let (mut en, mut pk, mut logs) = (0.0f32, 0.0f32, 0.0f32);
                 for w in window..window + glen {
                     for &x in f.spec.get(w * 128 + lo..w * 128 + hi).unwrap_or(&[]) {
                         en += x * x;
                         pk = pk.max(x * x);
+                        logs += approx_log2(x * x + 1e-6);
                     }
                 }
+                let n = ((hi - lo) * glen) as f32;
                 if let (Some(a), Some(p), Some(wd)) = (energy.get_mut(b), peak.get_mut(b), width.get_mut(b)) {
                     *a = en;
                     *p = pk;
-                    *wd = ((hi - lo) * glen) as f32;
+                    *wd = n;
+                }
+                if let Some(fl) = f.analysis.flatness.get_mut(g * 16 + b) {
+                    *fl = if en > 0.0 {
+                        crate::fmath::exp2f(logs / n) * n / en
+                    } else {
+                        0.0
+                    };
                 }
             }
             let mut thr = [0.0f32; 64];
-            psy::thresholds(model, &energy, &peak, &width, f.max_sfb, &mut thr);
+            psy::thresholds(
+                model,
+                &energy,
+                &peak,
+                &width,
+                f.max_sfb,
+                ath_scale * glen as f32,
+                &mut thr,
+            );
             for b in 0..f.max_sfb.min(64) {
                 let i = g * 16 + b;
                 let mut t = thr.get(b).copied().unwrap_or(0.0);
@@ -655,6 +698,10 @@ impl AacEncoder {
                 if let Some(m) = l.ms_used_mut(i) {
                     *m = use_ms;
                 }
+                // The right channel keeps a copy so its own band decisions can see it.
+                if let Some(m) = r.ms_used_mut(i) {
+                    *m = use_ms;
+                }
                 if use_ms {
                     for w in window..window + glen {
                         let range = w * 128 + lo..w * 128 + hi;
@@ -685,6 +732,7 @@ impl AacEncoder {
     fn predict_scalefactors(&mut self, c: usize) {
         let Some(state) = self.channels.get_mut(c) else { return };
         let f = &mut state.frame;
+        f.memo_len = [0; 128];
         for (x, a) in f.spec.iter().zip(f.xa.iter_mut()) {
             let r = crate::fmath::sqrtf(x.abs());
             *a = r * crate::fmath::sqrtf(r);
@@ -856,7 +904,21 @@ impl AacEncoder {
                 let Some(state) = self.channels.get_mut(c) else {
                     continue;
                 };
-                quantise_channel(&self.steps, self.bands, &mut state.frame, offset, &mut self.scratch);
+                let model = if state.frame.is_short() {
+                    &self.short_model
+                } else {
+                    &self.long_model
+                };
+                quantise_channel(
+                    &self.steps,
+                    self.bands,
+                    model,
+                    self.config.sample_rate,
+                    self.ath_scale,
+                    &mut state.frame,
+                    offset,
+                    &mut self.scratch,
+                );
                 let f = &state.frame;
                 bits += 8 + 3; // global gain, pulse, tns, gain control flags
                 bits += f.tns.map_or(0, |t| t.bits());
@@ -964,6 +1026,13 @@ fn full_scale_energy(mdct: &mut Imdct) -> (f64, f64) {
         spec.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>()
     };
     (long, short)
+}
+
+/// `log2(x)` for positive normal `x` from the float's bits (error below 0.09), for the spectral
+/// flatness, which needs only a rough value.
+#[inline]
+fn approx_log2(x: f32) -> f32 {
+    x.to_bits() as f32 * (1.0 / (1 << 23) as f32) - 127.0
 }
 
 fn window_long(n: usize) -> f32 {

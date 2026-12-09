@@ -27,7 +27,14 @@ const ATTACK_FLOOR: f32 = 128.0 * 1e-6;
 /// Sound pressure level taken for a full-scale sine when placing the threshold in quiet. The
 /// textbook value is about 96 dB; 156 dB in effect only floors the threshold of near-silent bands,
 /// which scored better with ViSQOL on music (coding quiet detail rather than leaving holes).
-const FULL_SCALE_SPL: f64 = 156.0;
+const FULL_SCALE_SPL: f64 = 96.0;
+
+/// The threshold in quiet assumes the loudest recent passage plays at full scale: it moves down
+/// with the running peak level, by at most this factor (30 dB). A quiet recording is played
+/// louder, so its quiet detail is more audible than its level alone suggests.
+pub(crate) const ATH_MAX_LOWERING: f32 = 1e-3;
+/// Per-frame decay of the running peak (about 5 dB per second at 48 kHz).
+pub(crate) const PEAK_DECAY: f32 = 0.987;
 
 /// Required signal-to-mask ratio in dB for a noise-like band and for a tonal band.
 const SMR_NOISE: f32 = 6.0;
@@ -38,8 +45,13 @@ pub(crate) struct BandModel {
     /// Spreading weights, `num_swb * num_swb`, row = maskee band.
     spread: Vec<f32>,
     /// Absolute threshold of each band, in the encoder's spectral energy units.
-    ath: Vec<f32>,
+    pub(crate) ath: Vec<f32>,
     pub(crate) num_swb: usize,
+    /// Relative noise-to-mask ratio each band is allowed: its lines per Bark, normalised to a
+    /// geometric mean of one. Spending a bit lowers a band's noise in proportion to its noise
+    /// over its line count, so with every Bark weighted alike the bit-optimal noise-to-mask ratio
+    /// grows with the lines per Bark: narrow low bands get less noise, wide high bands more.
+    pub(crate) nmr_weight: Vec<f32>,
 }
 
 impl BandModel {
@@ -74,15 +86,49 @@ impl BandModel {
                 let steps = 4;
                 for s in 0..=steps {
                     let f = ((a + (b - a) * f64::from(s) / f64::from(steps)) * hz_per_bin).max(20.0) / 1000.0;
-                    let db = 3.64 * fmath::pow(f, -0.8) - 6.5 * fmath::exp(-0.6 * (f - 3.3) * (f - 3.3))
-                        + 1e-3 * f * f * f * f;
-                    lowest = lowest.min(db);
+                    lowest = lowest.min(threshold_in_quiet(f));
                 }
                 (full_scale * fmath::pow(10.0, (lowest - FULL_SCALE_SPL) / 10.0)) as f32
             })
             .collect();
-        Self { spread, ath, num_swb }
+        let density: Vec<f64> = edges
+            .windows(2)
+            .map(|w| {
+                let (a, b) = edge_pair(w);
+                let dz = (bark(b * hz_per_bin) - bark(a * hz_per_bin)).max(1e-3);
+                (b - a) / dz
+            })
+            .collect();
+        let mean_log = density.iter().map(|d| d.ln()).sum::<f64>() / density.len().max(1) as f64;
+        let nmr_weight = density.iter().map(|d| (d.ln() - mean_log).exp() as f32).collect();
+        Self {
+            spread,
+            ath,
+            num_swb,
+            nmr_weight,
+        }
     }
+}
+
+/// Threshold in quiet in dB SPL at `khz`: Terhardt's approximation up to 8 kHz, then straight
+/// lines through the ISO 389-7 free-field thresholds of young listeners (about 12 dB at 12.5 kHz,
+/// 18 dB at 14 kHz, 40 dB at 16 kHz, 73 dB at 18 kHz). Terhardt's quartic term alone overstates
+/// the threshold above 10 kHz by 10 to 25 dB, which would drop audible high-frequency content.
+fn threshold_in_quiet(khz: f64) -> f64 {
+    const HIGH: [(f64, f64); 5] = [(8.0, 4.8), (12.5, 12.3), (14.0, 18.4), (16.0, 40.2), (18.0, 73.2)];
+    if khz < 8.0 {
+        return 3.64 * fmath::pow(khz, -0.8) - 6.5 * fmath::exp(-0.6 * (khz - 3.3) * (khz - 3.3))
+            + 1e-3 * khz * khz * khz * khz;
+    }
+    for pair in HIGH.windows(2) {
+        if let [(f0, d0), (f1, d1)] = pair {
+            if khz <= *f1 {
+                return d0 + (d1 - d0) * (khz - f0) / (f1 - f0);
+            }
+        }
+    }
+    // Above 18 kHz, continue the last slope (16.5 dB per kHz).
+    73.2 + 16.5 * (khz - 18.0)
 }
 
 /// The two edges of a `windows(2)` item.
@@ -98,6 +144,9 @@ fn edge_pair(w: &[u16]) -> (f64, f64) {
 pub(crate) struct BandAnalysis {
     pub(crate) energy: [f32; 128],
     pub(crate) threshold: [f32; 128],
+    /// Spectral flatness of the band (geometric over arithmetic mean of the squared
+    /// coefficients): about 0.28 for noise, near 0 for a few lines.
+    pub(crate) flatness: [f32; 128],
 }
 
 impl BandAnalysis {
@@ -105,6 +154,7 @@ impl BandAnalysis {
         Self {
             energy: [0.0; 128],
             threshold: [0.0; 128],
+            flatness: [0.0; 128],
         }
     }
 }
@@ -118,6 +168,7 @@ pub(crate) fn thresholds(
     band_peak: &[f32],
     band_width: &[f32],
     max_sfb: usize,
+    ath_scale: f32,
     out: &mut [f32],
 ) {
     let n = model.num_swb.min(band_energy.len()).min(out.len());
@@ -138,7 +189,7 @@ pub(crate) fn thresholds(
         };
         let smr = SMR_NOISE + (SMR_TONE - SMR_NOISE) * tonality;
         let thr = spread_e * fmath::exp2f(-smr * core::f32::consts::LOG2_10 / 10.0);
-        let ath = model.ath.get(i).copied().unwrap_or(0.0);
+        let ath = model.ath.get(i).copied().unwrap_or(0.0) * ath_scale;
         if let Some(o) = out.get_mut(i) {
             *o = thr.max(ath);
         }

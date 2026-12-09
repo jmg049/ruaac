@@ -5,6 +5,7 @@
 //! `q^(4/3) * 2^((s - 100)/4)`.
 
 use crate::bits::BitWriter;
+use crate::tables::generated::POW43;
 use crate::tables::huffman_data as data;
 
 /// Largest quantised magnitude the bitstream can carry.
@@ -14,18 +15,28 @@ const ROUND: f32 = 0.4054;
 /// A cost that rules a codebook out.
 pub(crate) const INF: u32 = u32::MAX / 4;
 
-/// `2^(-3 d / 16)` for `d = s - 100`, `s` in `0..=255`.
+/// `2^(-3 d / 16)` (quantiser step) and `2^(d / 4)` (dequantiser gain) for `d = s - 100`, `s`
+/// in `0..=255`.
 pub(crate) struct StepTable {
     inv: [f32; 256],
+    gain: [f32; 256],
 }
 
 impl StepTable {
     pub(crate) fn new() -> Self {
         let mut inv = [0.0f32; 256];
-        for (s, v) in inv.iter_mut().enumerate() {
+        let mut gain = [0.0f32; 256];
+        for (s, (v, g)) in inv.iter_mut().zip(gain.iter_mut()).enumerate() {
             *v = crate::fmath::exp2f(-3.0 * (s as f32 - 100.0) / 16.0);
+            *g = crate::fmath::exp2f((s as f32 - 100.0) / 4.0);
         }
-        Self { inv }
+        Self { inv, gain }
+    }
+
+    /// `2^((s - 100) / 4)`, `s` clamped to `0..=255`.
+    #[inline]
+    pub(crate) fn gain(&self, s: i32) -> f32 {
+        self.gain.get(s.clamp(0, 255) as usize).copied().unwrap_or(1.0)
     }
 
     /// `2^(-3 (s - 100) / 16)`, `s` clamped to `0..=255`.
@@ -46,6 +57,22 @@ pub(crate) fn quantise(x: &[f32], xa: &[f32], inv: f32, q: &mut [i32]) -> i32 {
         *d = if v < 0.0 { -m } else { m };
     }
     max
+}
+
+/// Squared error of quantising `x` (with `xa = |x|^(3/4)`) at scalefactor `s` and dequantising
+/// it again, as the decoder does.
+#[inline]
+pub(crate) fn distortion(x: &[f32], xa: &[f32], steps: &StepTable, s: i32) -> f32 {
+    let inv = steps.inv(s);
+    let gain = steps.gain(s);
+    let mut d = 0.0f32;
+    for (&v, &a) in x.iter().zip(xa) {
+        let q = ((a * inv + ROUND) as i32).min(MAX_Q) as usize;
+        let r = POW43.get(q).copied().unwrap_or(0.0) * gain;
+        let e = v.abs() - r;
+        d += e * e;
+    }
+    d
 }
 
 /// The smallest codebook that can carry magnitudes up to `max` (0 for an all-zero band).
@@ -133,6 +160,14 @@ pub(crate) fn band_bits(cb: u8, q: &[i32]) -> u32 {
         bits += u32::from(book.get(i).map_or(32, |&(_, l)| l)) + extra;
     }
     bits
+}
+
+/// Bits to code `n` zeros (a multiple of 4) with book `cb`.
+#[inline]
+pub(crate) fn zero_bits(cb: u8, n: usize) -> u32 {
+    let zero = [0i32; 4];
+    let per = band_bits(cb, zero.get(..dim(cb)).unwrap_or(&[]));
+    per * (n / dim(cb)) as u32
 }
 
 /// Writes the quantised values `q` with book `cb` (codewords, sign bits, escapes).
