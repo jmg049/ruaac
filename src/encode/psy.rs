@@ -100,7 +100,10 @@ impl BandModel {
             })
             .collect();
         let mean_log = density.iter().map(|&d| fmath::log10(d)).sum::<f64>() / density.len().max(1) as f64;
-        let nmr_weight = density.iter().map(|&d| fmath::pow(10.0, fmath::log10(d) - mean_log) as f32).collect();
+        let nmr_weight = density
+            .iter()
+            .map(|&d| fmath::pow(10.0, fmath::log10(d) - mean_log) as f32)
+            .collect();
         Self {
             spread,
             ath,
@@ -129,6 +132,22 @@ fn threshold_in_quiet(khz: f64) -> f64 {
     }
     // Above 18 kHz, continue the last slope (16.5 dB per kHz).
     73.2 + 16.5 * (khz - 18.0)
+}
+
+/// `sum(a[i] * b[i])` in eight partial sums, so the loop runs as vector operations.
+pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    let (a, b) = (a.get(..n).unwrap_or(&[]), b.get(..n).unwrap_or(&[]));
+    let mut acc = [0.0f32; 8];
+    let (ac, at) = (a.chunks_exact(8), a.chunks_exact(8).remainder());
+    let bt = b.chunks_exact(8).remainder();
+    for (x, y) in ac.zip(b.chunks_exact(8)) {
+        for ((s, &p), &q) in acc.iter_mut().zip(x).zip(y) {
+            *s += p * q;
+        }
+    }
+    let tail: f32 = at.iter().zip(bt).map(|(p, q)| p * q).sum();
+    acc.iter().sum::<f32>() + tail
 }
 
 /// The two edges of a `windows(2)` item.
@@ -177,7 +196,7 @@ pub(crate) fn thresholds(
             .spread
             .get(i * model.num_swb..(i + 1) * model.num_swb)
             .unwrap_or(&[]);
-        let spread_e: f32 = row.iter().zip(band_energy).map(|(w, e)| w * e).sum();
+        let spread_e = dot(row, band_energy);
         let e = band_energy.get(i).copied().unwrap_or(0.0);
         let width = band_width.get(i).copied().unwrap_or(1.0).max(2.0);
         let peak = band_peak.get(i).copied().unwrap_or(0.0);

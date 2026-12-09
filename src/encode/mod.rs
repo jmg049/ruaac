@@ -131,6 +131,16 @@ struct ChannelFrame {
     /// `memo_len` entries.
     memo: [[(i16, f32); 6]; 128],
     memo_len: [u8; 128],
+    /// The scalefactor each band's `q` was quantised with this frame (`i32::MIN`: none yet) and
+    /// its largest magnitude; the scalefactor its codebook costs `cost_row` were counted for.
+    /// The rate search revisits most bands at an unchanged scalefactor.
+    q_sf: [i32; 128],
+    q_max: [i32; 128],
+    /// Each band's last searched scalefactor and the offset it was searched at (start of the next
+    /// search; `i32::MIN`: none this frame).
+    last_search: [(i32, i32); 128],
+    cost_sf: [i32; 128],
+    cost_row: [[u32; 16]; 128],
     /// Pre-echo control: thresholds of the previous long frame.
     prev_threshold: [f32; 64],
     prev_long: bool,
@@ -159,6 +169,11 @@ impl ChannelFrame {
             tns: None,
             memo: [[(0, 0.0); 6]; 128],
             memo_len: [0; 128],
+            q_sf: [i32::MIN; 128],
+            q_max: [0; 128],
+            last_search: [(i32::MIN, 0); 128],
+            cost_sf: [i32::MIN; 128],
+            cost_row: [[0; 16]; 128],
             prev_threshold: [0.0; 64],
             prev_long: false,
         }
@@ -733,6 +748,9 @@ impl AacEncoder {
         let Some(state) = self.channels.get_mut(c) else { return };
         let f = &mut state.frame;
         f.memo_len = [0; 128];
+        f.q_sf = [i32::MIN; 128];
+        f.last_search = [(i32::MIN, 0); 128];
+        f.cost_sf = [i32::MIN; 128];
         for (x, a) in f.spec.iter().zip(f.xa.iter_mut()) {
             let r = crate::fmath::sqrtf(x.abs());
             *a = r * crate::fmath::sqrtf(r);

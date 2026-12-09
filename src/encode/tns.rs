@@ -56,11 +56,7 @@ pub(crate) fn analyse(spec: &mut [f32; 1024], edges: &[u16], limit: usize, sampl
     // Autocorrelation.
     let mut r = [0.0f64; MAX_ORDER + 1];
     for (lag, rv) in r.iter_mut().enumerate() {
-        *rv = x
-            .iter()
-            .zip(x.iter().skip(lag))
-            .map(|(&a, &b)| f64::from(a) * f64::from(b))
-            .sum();
+        *rv = f64::from(super::psy::dot(x, x.get(lag..).unwrap_or(&[])));
     }
     if r[0] <= 0.0 {
         return None;

@@ -112,18 +112,17 @@ pub(super) fn quantise_channel(
                 let base = f.base_sf.get(i).copied().unwrap_or(255);
                 let min = f.min_sf.get(i).copied().unwrap_or(0);
                 let (lo, hi) = band(edges, b);
-                search_sf(
-                    steps,
-                    f,
-                    i,
-                    window,
-                    glen,
-                    lo,
-                    hi,
-                    (base + offset).clamp(min, 255),
-                    min,
-                    target,
-                )
+                // Start from this band's last search, moved by the change of offset, or else from
+                // the prediction.
+                let start = match f.last_search.get(i).copied() {
+                    Some((s, o)) if s != i32::MIN => s + (offset - o),
+                    _ => base + offset,
+                };
+                let s = search_sf(steps, f, i, window, glen, lo, hi, start.clamp(min, 255), min, target);
+                if let Some(l) = f.last_search.get_mut(i) {
+                    *l = (s, offset);
+                }
+                s
             };
             if let Some(v) = f.sf.get_mut(i) {
                 *v = s;
@@ -268,17 +267,26 @@ fn quantise_all(steps: &StepTable, edges: &[u16], f: &mut ChannelFrame, became_z
         for b in 0..f.max_sfb {
             let i = g * 16 + b;
             let (lo, hi) = band(edges, b);
-            let s = f.sf.get(i).copied().unwrap_or(-1);
+            let s = f.sf.get(i).copied().unwrap_or(-1).max(-1);
             let mut max = 0;
-            for w in window..window + glen {
-                let r = w * 128 + lo..w * 128 + hi;
-                let (Some(x), Some(xa), Some(q)) = (f.spec.get(r.clone()), f.xa.get(r.clone()), f.q.get_mut(r)) else {
-                    continue;
-                };
-                if s < 0 {
-                    q.fill(0);
-                } else {
-                    max = max.max(quant::quantise(x, xa, steps.inv(s), q));
+            if f.q_sf.get(i) == Some(&s) {
+                max = f.q_max.get(i).copied().unwrap_or(0);
+            } else {
+                for w in window..window + glen {
+                    let r = w * 128 + lo..w * 128 + hi;
+                    let (Some(x), Some(xa), Some(q)) = (f.spec.get(r.clone()), f.xa.get(r.clone()), f.q.get_mut(r))
+                    else {
+                        continue;
+                    };
+                    if s < 0 {
+                        q.fill(0);
+                    } else {
+                        max = max.max(quant::quantise(x, xa, steps.inv(s), q));
+                    }
+                }
+                if let (Some(qs), Some(qm)) = (f.q_sf.get_mut(i), f.q_max.get_mut(i)) {
+                    *qs = s;
+                    *qm = max;
                 }
             }
             if s >= 0 && max == 0 {
@@ -350,6 +358,9 @@ fn zero_band(edges: &[u16], f: &mut ChannelFrame, g: usize, b: usize) {
     if let Some(v) = f.sf.get_mut(g * 16 + b) {
         *v = -1;
     }
+    if let Some(v) = f.q_sf.get_mut(g * 16 + b) {
+        *v = -1;
+    }
 }
 
 fn band(edges: &[u16], b: usize) -> (usize, usize) {
@@ -393,17 +404,17 @@ fn choose_books(edges: &[u16], f: &mut ChannelFrame) {
         for b in 0..nb.min(64) {
             let i = g * 16 + b;
             let (lo, hi) = band(edges, b);
-            let coded = f.sf.get(i).copied().unwrap_or(-1) >= 0;
-            let mut max = 0;
-            if coded {
-                for w in window..window + glen {
-                    for &v in f.q.get(w * 128 + lo..w * 128 + hi).unwrap_or(&[]) {
-                        max = max.max(v.abs());
-                    }
-                }
-            }
+            let s_i = f.sf.get(i).copied().unwrap_or(-1);
+            let coded = s_i >= 0;
+            let max = if coded { f.q_max.get(i).copied().unwrap_or(0) } else { 0 };
             let min = quant::min_book(max);
             let Some(row) = cost.get_mut(b) else { continue };
+            if coded && f.cost_sf.get(i) == Some(&s_i) {
+                if let Some(cached) = f.cost_row.get(i) {
+                    *row = *cached;
+                }
+                continue;
+            }
             if f.noise.get(i).copied().unwrap_or(false) {
                 if let Some(c) = row.get_mut(usize::from(NOISE_HCB)) {
                     *c = 0;
@@ -427,6 +438,12 @@ fn choose_books(edges: &[u16], f: &mut ChannelFrame) {
                 };
                 if let Some(c) = row.get_mut(usize::from(cb)) {
                     *c = bits;
+                }
+            }
+            if coded {
+                if let (Some(cs), Some(cr)) = (f.cost_sf.get_mut(i), f.cost_row.get_mut(i)) {
+                    *cs = s_i;
+                    *cr = *row;
                 }
             }
         }

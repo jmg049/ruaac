@@ -65,6 +65,66 @@ pub(crate) fn quantise(x: &[f32], xa: &[f32], inv: f32, q: &mut [i32]) -> i32 {
 pub(crate) fn distortion(x: &[f32], xa: &[f32], steps: &StepTable, s: i32) -> f32 {
     let inv = steps.inv(s);
     let gain = steps.gain(s);
+    #[cfg(target_arch = "x86_64")]
+    if crate::cpu::has_avx2_fma() {
+        // SAFETY: `has_avx2_fma` checked that the CPU and the OS support AVX2 and FMA, the only
+        // requirement of the kernel.
+        #[allow(unsafe_code)]
+        return unsafe { distortion_avx2(x, xa, inv, gain) };
+    }
+    distortion_scalar(x, xa, inv, gain)
+}
+
+/// [`distortion`] eight values at a time with a gather from `POW43` (the sum is ordered
+/// differently, so the result differs from the scalar one by rounding).
+///
+/// # Safety
+///
+/// The CPU must support AVX2 and FMA.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(unsafe_code, unused_unsafe)]
+unsafe fn distortion_avx2(x: &[f32], xa: &[f32], inv: f32, gain: f32) -> f32 {
+    use core::arch::x86_64::{
+        _mm_add_ps, _mm_cvtss_f32, _mm_movehl_ps, _mm_shuffle_ps, _mm256_and_ps, _mm256_castps256_ps128,
+        _mm256_castsi256_ps, _mm256_cvttps_epi32, _mm256_extractf128_ps, _mm256_fmadd_ps, _mm256_i32gather_ps,
+        _mm256_loadu_ps, _mm256_min_ps, _mm256_mul_ps, _mm256_set1_epi32, _mm256_set1_ps, _mm256_setzero_ps,
+        _mm256_sub_ps,
+    };
+    let n = x.len().min(xa.len());
+    let body = n - n % 8;
+    let (xb, xt) = x.split_at(body.min(x.len()));
+    let (ab, at) = xa.split_at(body.min(xa.len()));
+    // SAFETY: AVX2 and FMA are enabled (caller). Each load reads `i..i + 8` with `i + 8 <= body`,
+    // within both slices. The gather indices are `trunc(min(xa * inv + ROUND, 8191))`: at least 0
+    // (`xa >= 0`, and `min` returns 8191 for a NaN), at most 8191 < `POW43.len()`.
+    let sum = unsafe {
+        let vinv = _mm256_set1_ps(inv);
+        let vround = _mm256_set1_ps(ROUND);
+        let vmax = _mm256_set1_ps(MAX_Q as f32);
+        let vgain = _mm256_set1_ps(gain);
+        let abs = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFF_FFFF));
+        let mut acc = _mm256_setzero_ps();
+        let mut i = 0;
+        while i < body {
+            let a = _mm256_loadu_ps(ab.as_ptr().add(i));
+            let v = _mm256_and_ps(_mm256_loadu_ps(xb.as_ptr().add(i)), abs);
+            let u = _mm256_min_ps(_mm256_fmadd_ps(a, vinv, vround), vmax);
+            let q = _mm256_cvttps_epi32(u);
+            let r = _mm256_mul_ps(_mm256_i32gather_ps::<4>(POW43.as_ptr(), q), vgain);
+            let e = _mm256_sub_ps(v, r);
+            acc = _mm256_fmadd_ps(e, e, acc);
+            i += 8;
+        }
+        let s4 = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps::<1>(acc));
+        let s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+        _mm_cvtss_f32(_mm_add_ps(s2, _mm_shuffle_ps::<1>(s2, s2)))
+    };
+    sum + distortion_scalar(xt, at, inv, gain)
+}
+
+#[inline]
+fn distortion_scalar(x: &[f32], xa: &[f32], inv: f32, gain: f32) -> f32 {
     let mut d = 0.0f32;
     for (&v, &a) in x.iter().zip(xa) {
         let q = ((a * inv + ROUND) as i32).min(MAX_Q) as usize;
@@ -224,6 +284,31 @@ pub(crate) fn write_sf(w: &mut BitWriter, d: i32) {
 mod tests {
     use super::*;
     use crate::bits::{BitReader, PADDING};
+
+    /// The AVX2 distortion kernel against the scalar loop, on lengths with and without a tail of
+    /// four and on values that quantise to every magnitude range up to the 8191 limit.
+    #[test]
+    fn distortion_kernels_agree() {
+        let steps = StepTable::new();
+        let mut seed = 5u32;
+        for n in [4usize, 8, 12, 32, 36, 96] {
+            let x: Vec<f32> = (0..n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    ((seed >> 8) as f32 / 16_777_216.0 - 0.5) * 4e5
+                })
+                .collect();
+            let xa: Vec<f32> = x.iter().map(|v| v.abs().powf(0.75)).collect();
+            for s in [0, 60, 100, 140, 200] {
+                let want = distortion_scalar(&x, &xa, steps.inv(s), steps.gain(s));
+                let got = distortion(&x, &xa, &steps, s);
+                assert!(
+                    (got - want).abs() <= want.abs() * 1e-5 + 1e-3,
+                    "n {n} s {s}: {got} vs {want}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn escape_bit_counts() {
