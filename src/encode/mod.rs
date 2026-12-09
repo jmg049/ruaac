@@ -2,10 +2,13 @@
 //!
 //! Per access unit: the input (one frame ahead of the output, so the next block's transients are
 //! known) is windowed by the window sequence and transformed by the MDCT; the psychoacoustic model
-//! ([`psy`]) gives each band a masking threshold; channel pairs choose mid/side per band; a
-//! scalefactor is predicted per band from its threshold, and one global offset to all of them is
-//! searched so that the frame fits its bit budget (rate-distortion loop); codebooks and sections
-//! are chosen by dynamic programming; the bit reservoir carries unused bits to later frames.
+//! ([`psy`]) gives each band a masking threshold; channel pairs choose mid/side per band; each
+//! band's allowed noise is its threshold times a global factor (and times its lines per Bark, the
+//! bit-optimal weighting), capped at half the band's energy so no audible band is left empty;
+//! noise-like high bands that would be coded that coarsely are sent as noise (PNS); each band's
+//! scalefactor is the coarsest whose measured quantisation error meets its allowance; the global
+//! factor is searched so the frame fits its bit budget; codebooks and sections are chosen by
+//! dynamic programming; the bit reservoir carries unused bits to later frames.
 
 mod channel;
 mod psy;
@@ -1008,8 +1011,8 @@ impl AacEncoder {
     }
 }
 
-/// Default audio bandwidth for a bit rate per channel (chosen by ViSQOL scores on music: wide
-/// bandwidth scored better than the narrower cut-offs encoders often use at low rates).
+/// Highest coded frequency for a bit rate per channel. Within it, the threshold in quiet and the
+/// rate loop decide which bands carry data.
 fn default_bandwidth(per_channel: u32) -> u32 {
     match per_channel {
         0..=16_000 => 7_000,

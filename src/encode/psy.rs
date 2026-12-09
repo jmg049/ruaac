@@ -5,9 +5,10 @@
 //! two-slope spreading function on the Bark scale (falling 25 dB per Bark towards lower and 10 dB
 //! per Bark towards higher frequencies), the required signal-to-mask ratio moves between
 //! noise-masking-tone and tone-masking-noise levels with the band's tonality, the result is
-//! limited below by the absolute threshold of hearing (placed low, see [`FULL_SCALE_SPL`]) and, for long blocks, by
-//! twice the previous frame's threshold (pre-echo control). Tonality is estimated from the band's peak-to-mean energy
-//! ratio rather than from model 2's unpredictability measure, which needs two past spectra.
+//! limited below by the threshold in quiet (full scale at 96 dB SPL, moved down with the running
+//! peak level, see [`ATH_MAX_LOWERING`]) and, for long blocks, by twice the previous frame's
+//! threshold (pre-echo control). Tonality is estimated from the band's peak-to-mean energy ratio
+//! rather than from model 2's unpredictability measure, which needs two past spectra.
 //!
 //! Transients are detected on the high-passed input in 128-sample segments aligned with the short
 //! windows of the next block; an attack (a segment more than ten times as loud as the eight before
@@ -24,9 +25,7 @@ const ATTACK_RATIO: f32 = 10.0;
 /// first-differenced signal at about -60 dBFS).
 const ATTACK_FLOOR: f32 = 128.0 * 1e-6;
 
-/// Sound pressure level taken for a full-scale sine when placing the threshold in quiet. The
-/// textbook value is about 96 dB; 156 dB in effect only floors the threshold of near-silent bands,
-/// which scored better with ViSQOL on music (coding quiet detail rather than leaving holes).
+/// Sound pressure level taken for a full-scale sine when placing the threshold in quiet.
 const FULL_SCALE_SPL: f64 = 96.0;
 
 /// The threshold in quiet assumes the loudest recent passage plays at full scale: it moves down

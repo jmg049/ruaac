@@ -2,7 +2,7 @@
 //!
 //! An LPC filter over frequency is fitted to the spectrum above about 1.4 kHz (Levinson-Durbin on
 //! its autocorrelation, order up to 12). When it predicts well (prediction gain above 2; the ISO
-//! reference encoder uses 1.4, which scored slightly lower with ViSQOL here), its reflection coefficients are quantised
+//! reference encoder uses 1.4), its reflection coefficients are quantised
 //! with 4-bit resolution and the spectrum is filtered by the inverse (FIR) filter built from the quantised
 //! coefficients, so the decoder's all-pole filter restores it and shapes the quantisation noise
 //! in time like the signal's envelope.
