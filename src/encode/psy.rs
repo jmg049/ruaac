@@ -99,8 +99,8 @@ impl BandModel {
                 (b - a) / dz
             })
             .collect();
-        let mean_log = density.iter().map(|d| d.ln()).sum::<f64>() / density.len().max(1) as f64;
-        let nmr_weight = density.iter().map(|d| (d.ln() - mean_log).exp() as f32).collect();
+        let mean_log = density.iter().map(|&d| fmath::log10(d)).sum::<f64>() / density.len().max(1) as f64;
+        let nmr_weight = density.iter().map(|&d| fmath::pow(10.0, fmath::log10(d) - mean_log) as f32).collect();
         Self {
             spread,
             ath,
