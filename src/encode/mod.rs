@@ -230,6 +230,8 @@ pub struct AacEncoder {
     /// Running input peak, and the factor it puts on the threshold in quiet.
     peak: f32,
     ath_scale: f32,
+    /// Offset and size of the last quantisation of this frame (every channel holds its result).
+    last_eval: Option<(i32, u32)>,
     frames_in: u64,
     samples_in: u64,
     units_out: u64,
@@ -347,6 +349,7 @@ impl AacEncoder {
             last_offset: 0,
             peak: 0.0,
             ath_scale: 1.0,
+            last_eval: None,
             frames_in: 0,
             samples_in: 0,
             units_out: 0,
@@ -481,6 +484,7 @@ impl AacEncoder {
     /// Encodes access unit `m` from the buffered input.
     fn encode_unit(&mut self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
         self.analyse();
+        self.last_eval = None;
         let budget = self.frame_budget();
         let offset = self.rate_loop(budget);
         self.last_offset = offset;
@@ -892,8 +896,13 @@ impl AacEncoder {
     /// Quantises at `offset` and, if the frame still exceeds `budget`, drops upper bands until it
     /// fits (as a last resort down to an empty frame).
     fn fit(&mut self, offset: i32, budget: u32) {
+        // The search usually ends on this offset, leaving every channel quantised with it.
+        let mut bits = match self.last_eval {
+            Some((o, b)) if o == offset => b,
+            _ => self.frame_bits(offset),
+        };
         let mut cut = 0;
-        while self.frame_bits(offset) > budget && cut < 64 {
+        while bits > budget && cut < 64 {
             cut += 1;
             for state in &mut self.channels {
                 let f = &mut state.frame;
@@ -903,12 +912,19 @@ impl AacEncoder {
                     f.max_sfb.saturating_sub(1).max(1)
                 };
             }
+            bits = self.frame_bits(offset);
         }
     }
 
     /// Quantises every channel with `offset` and returns the exact size of the access unit in
     /// bits, before byte alignment and fill.
     fn frame_bits(&mut self, offset: i32) -> u32 {
+        let bits = self.count_frame_bits(offset);
+        self.last_eval = Some((offset, bits));
+        bits
+    }
+
+    fn count_frame_bits(&mut self, offset: i32) -> u32 {
         let mut bits = 3; // END
         let elements = self.elements.clone();
         for &(kind, first) in &elements {
