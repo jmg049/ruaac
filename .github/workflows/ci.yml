@@ -102,6 +102,11 @@ jobs:
           components: miri
       - uses: Swatinem/rust-cache@v2
       - run: cargo +nightly miri test --lib
+      # The AVX2 and FMA kernels (run-time detection is off under Miri; the tests call them when
+      # the build enables the features).
+      - run: cargo +nightly miri test --lib -- avx2_and_baseline_kernels_agree distortion_kernels_agree
+        env:
+          RUSTFLAGS: "-C target-feature=+avx2,+fma"
 
   fuzz:
     name: fuzz (60 s per target)

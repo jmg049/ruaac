@@ -306,6 +306,17 @@ mod tests {
                     (got - want).abs() <= want.abs() * 1e-5 + 1e-3,
                     "n {n} s {s}: {got} vs {want}"
                 );
+                // Under Miri detection is off: call the kernel when the build enables AVX2 and FMA.
+                #[cfg(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma"))]
+                {
+                    // SAFETY: the build enables AVX2 and FMA.
+                    #[allow(unsafe_code)]
+                    let got = unsafe { distortion_avx2(&x, &xa, steps.inv(s), steps.gain(s)) };
+                    assert!(
+                        (got - want).abs() <= want.abs() * 1e-5 + 1e-3,
+                        "n {n} s {s}: {got} vs {want}"
+                    );
+                }
             }
         }
     }
