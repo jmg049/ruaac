@@ -142,10 +142,15 @@ impl BandModel {
 
 /// Threshold in quiet in dB SPL at `khz`: Terhardt's approximation up to 8 kHz, then straight
 /// lines through the ISO 389-7 free-field thresholds of young listeners (about 12 dB at 12.5 kHz,
-/// 18 dB at 14 kHz, 40 dB at 16 kHz, 73 dB at 18 kHz). Terhardt's quartic term alone overstates
-/// the threshold above 10 kHz by 10 to 25 dB, which would drop audible high-frequency content.
+/// 18 dB at 14 kHz, 40 dB at 16 kHz), and level from 16 kHz up. Terhardt's quartic term alone
+/// overstates the threshold above 10 kHz by 10 to 25 dB, which would drop audible high-frequency
+/// content. Above 16 kHz the measured thresholds rise by over 15 dB per kHz and differ between
+/// listeners by more than that, and the playback level is only assumed; holding the 16 kHz value
+/// lets the rate loop and the bandwidth limit, not the curve, decide whether the top band is coded
+/// (on 15 items this raised ViSQOL by 0.05 to 0.09 from 64 to 192 kb/s with the noise-to-mask
+/// ratio unchanged).
 fn threshold_in_quiet(khz: f64) -> f64 {
-    const HIGH: [(f64, f64); 5] = [(8.0, 4.8), (12.5, 12.3), (14.0, 18.4), (16.0, 40.2), (18.0, 73.2)];
+    const HIGH: [(f64, f64); 4] = [(8.0, 4.8), (12.5, 12.3), (14.0, 18.4), (16.0, 40.2)];
     if khz < 8.0 {
         return 3.64 * fmath::pow(khz, -0.8) - 6.5 * fmath::exp(-0.6 * (khz - 3.3) * (khz - 3.3))
             + 1e-3 * khz * khz * khz * khz;
@@ -157,8 +162,7 @@ fn threshold_in_quiet(khz: f64) -> f64 {
             }
         }
     }
-    // Above 18 kHz, continue the last slope (16.5 dB per kHz).
-    73.2 + 16.5 * (khz - 18.0)
+    40.2
 }
 
 /// `sum(a[i] * b[i])` in eight partial sums, so the loop runs as vector operations.
