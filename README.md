@@ -96,42 +96,50 @@ The encoder: sine windows with block switching on detected transients (grouped s
 a band-wise psychoacoustic model in the manner of ISO/IEC 13818-7 model 2 (Bark-domain
 spreading, tonality-dependent signal-to-mask ratio, pre-echo control, a threshold in quiet at
 96 dB SPL for full scale that follows the running peak level), mid/side per band, TNS on long
-windows and perceptual noise substitution for noise-like high bands. Each band's scalefactor is the
-coarsest whose measured quantisation error stays within its allowed noise: the masking threshold
-times one global factor, weighted by the band's lines per Bark (the bit-optimal distribution) and
-capped at half the band's energy so audible bands are not left empty. The global factor is
-searched to fit each frame's budget; codebooks and sections are chosen by dynamic programming,
-and a bit reservoir carries unused bits forward. Rate control is a constant bit rate (`bitrate`)
-or constant quality (`quality`, 1 to 10; about 55 to 70 kb/s at 1 and 320 to 390 kb/s at 10 for
-stereo music, rising with every step). Mono to 5.1 (channel configurations 1 to 6) and 7.1
-(configuration 7), in AAC channel order. No intensity stereo or pulse data.
+windows and perceptual noise substitution for noise-like high bands. Each band first gets a
+noise-target scalefactor, the coarsest whose measured quantisation error stays within its allowed
+noise: the masking threshold times one global factor, weighted by the band's lines per Bark and
+capped at half the band's energy so audible bands are not left empty. Around that target each band
+has nine candidate scalefactors, measured for distortion and bits; a trellis over the bands picks
+among them to minimise the noise-to-threshold ratio (weighted by Bark width) plus a bit price,
+counting the scalefactor codewords, which are sent as differences. The global factor and the price
+are searched together to fit each frame's budget; codebooks and sections are chosen by dynamic
+programming over every codebook, and a bit reservoir carries unused bits forward. Rate control is
+a constant bit rate (`bitrate`) or constant quality (`quality`, 1 to 10; about 55 to 70 kb/s at 1
+and 320 to 390 kb/s at 10 for stereo music, rising with every step). Mono to 5.1 (channel
+configurations 1 to 6) and 7.1 (configuration 7), in AAC channel order. No intensity stereo or
+pulse data (intensity stereo was tried from 6 kHz at up to 32 kb/s per channel and lowered
+ViSQOL by 0.07 to 0.10).
 
 Quality against ffmpeg 9's native `aac` encoder, 15 stereo items (speech, castanets,
 glockenspiel, guitar, harpsichord, piano, soprano, a dense pop mix, two orchestral pieces,
 contrabassoon, synthetic electronic, applause and tones) and 6 mono items (speech and three music
 downmixes) at 32 to 64 kb/s. Measures: ViSQOL v3 audio mode (MOS-LQO), a total noise-to-mask ratio
 from an independent masking model (Johnston offsets, Schroeder spreading, threshold in quiet;
-lower is better), segmental SNR, and noise before attacks. Mean ruaac / ffmpeg, with wins, ties
-and losses of ruaac per item:
+lower is better), SNR, segmental SNR, and noise before attacks. Mean ruaac / ffmpeg, with wins,
+ties and losses of ruaac per item (ties: 0.05 MOS, 0.5 dB):
 
-| kb/s | items | ViSQOL | NMR dB | segmental SNR dB | pre-echo dB |
-|---|---|---|---|---|---|
-| 32 (mono) | 6 | 4.02 / 4.01 (1-4-1) | 10.5 / 8.5 (0-0-6) | 12.7 / 16.6 (0-0-6) | -10.6 / -11.5 (1-2-3) |
-| 48 | 21 | 3.56 / 3.92 (4-1-16) | 9.7 / 8.5 (6-6-9) | 13.8 / 14.0 (11-0-10) | -11.3 / -10.2 (8-0-10) |
-| 64 | 21 | 3.99 / 4.07 (3-4-14) | 7.5 / 5.1 (1-1-19) | 16.7 / 20.1 (1-0-20) | -14.0 / -16.3 (4-1-13) |
-| 96 | 15 | 4.16 / 4.10 (7-6-2) | 5.0 / 1.1 (0-0-15) | 20.2 / 24.8 (1-0-14) | -16.0 / -19.2 (3-0-9) |
-| 128 | 15 | 4.26 / 4.33 (2-4-9) | 0.6 / -2.8 (1-1-13) | 24.0 / 27.5 (0-1-14) | -19.1 / -21.9 (3-0-9) |
-| 192 | 15 | 4.39 / 4.60 (0-4-11) | -8.5 / -7.7 (8-4-3) | 29.0 / 30.6 (0-1-14) | -23.2 / -27.4 (0-3-9) |
+| kb/s | items | ViSQOL | NMR dB | SNR dB | segmental SNR dB | pre-echo dB |
+|---|---|---|---|---|---|---|
+| 32 (mono) | 6 | 4.10 / 4.01 (3-2-1) | 8.6 / 8.5 (2-1-3) | 13.2 / 15.6 (0-1-5) | 15.3 / 16.6 (0-1-5) | -12.1 / -11.5 (3-0-3) |
+| 48 | 21 | 3.85 / 3.92 (8-3-10) | 7.5 / 8.5 (12-0-9) | 13.8 / 12.9 (11-0-10) | 16.6 / 14.0 (11-0-10) | -12.6 / -10.2 (9-2-7) |
+| 64 | 21 | 4.06 / 4.07 (5-6-10) | 4.6 / 5.1 (7-5-9) | 16.7 / 18.6 (1-6-14) | 19.8 / 20.1 (5-2-14) | -15.5 / -16.3 (6-4-8) |
+| 96 | 15 | 4.19 / 4.10 (8-5-2) | 2.0 / 1.1 (5-4-6) | 19.1 / 22.2 (1-1-13) | 22.6 / 24.8 (1-2-12) | -17.7 / -19.2 (4-3-5) |
+| 128 | 15 | 4.35 / 4.33 (5-7-3) | -2.1 / -2.8 (7-1-7) | 22.9 / 25.7 (2-2-11) | 25.8 / 27.5 (1-5-9) | -20.7 / -21.9 (5-2-5) |
+| 192 | 15 | 4.50 / 4.60 (0-5-10) | -9.3 / -7.7 (12-1-2) | 29.1 / 31.0 (2-1-12) | 30.1 / 30.6 (0-9-6) | -24.2 / -27.4 (3-0-9) |
 
-ffmpeg's encoder is still better on most items: by about 2 to 5 dB of noise-to-mask ratio from 32
-to 128 kb/s and on ViSQOL at 48, 64 and 192 kb/s; ruaac is level or ahead on ViSQOL at 32 and
-96 kb/s and on NMR at 192 kb/s. ruaac holds its bit rate exactly; ffmpeg undershoots, most on
-mono speech (27 kb/s for 32). Against faac 2.1, ruaac has the lower noise-to-mask ratio at every
-rate and the higher ViSQOL at 32, 64 and 96 kb/s. libfdk_aac was not available for comparison.
-Every stream the tests produce decodes in ffmpeg to the same samples as in ruaac (within 2e-7, or
-1.2e-4 where TNS's recursive filter amplifies float rounding).
+ruaac holds its bit rate exactly; ffmpeg undershoots by 4 to 6 % on music and most on mono speech
+(27 kb/s for 32). At ffmpeg's measured rate per item, ruaac's noise-to-mask ratio is 0.9 dB worse
+at 32 kb/s, 0.7 at 64, 1.9 at 96 and 2.1 at 128, and better by 0.5 at 48 and level at 192; ViSQOL
+at that rate is 0.03 higher at 32 and 96, 0.02 to 0.09 lower at 48, 64 and 128 and 0.13 lower at
+192.
+The remaining gaps are waveform SNR from 64 kb/s up, noise before attacks from 64 kb/s up, and
+ViSQOL at 192 kb/s. Against faac 2.1, ruaac has the lower noise-to-mask ratio at every rate (by 3
+to 8 dB) and the higher ViSQOL at 32, 64 and 96 kb/s. libfdk_aac was not available for
+comparison. Every stream the tests produce decodes in ffmpeg to the same samples as in ruaac
+(within 2e-7, or 1.2e-4 where TNS's recursive filter amplifies float rounding).
 
-Encode speed, ten minutes of stereo 44.1 kHz at 128 kb/s, interleaved runs: ruaac 2.2 s (median
+Encode speed, ten minutes of stereo 44.1 kHz at 128 kb/s, interleaved runs: ruaac 2.1 s (median
 of 5, `examples/encode_adts`), ffmpeg's encoder 7.2 s (one thread).
 `cargo bench --bench encode` repeats the comparison.
 
