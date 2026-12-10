@@ -77,6 +77,8 @@ pub(crate) struct Slot {
     pub(crate) tag: Option<u8>,
     /// First output channel of the element.
     pub(crate) channel: usize,
+    /// Program config element group: 0 front, 1 side, 2 back, 3 LFE.
+    pub(crate) group: u8,
 }
 
 /// The channel layout of a stream: its elements in output order and the position of each channel.
@@ -84,18 +86,35 @@ pub(crate) struct Slot {
 pub(crate) struct Layout {
     pub(crate) slots: Vec<Slot>,
     pub(crate) positions: Vec<ChannelPosition>,
-    /// The program config element lists coupling channel elements.
-    pub(crate) coupling: bool,
+    /// The coupling channel elements a program config element lists, as their 5-bit fields
+    /// (`cc_element_is_ind_sw` and the instance tag).
+    pub(crate) cc: Vec<u8>,
 }
 
 impl Layout {
     fn push(&mut self, kind: ElementKind, tag: Option<u8>, positions: &[ChannelPosition]) {
+        let group = match positions.first() {
+            Some(ChannelPosition::SideLeft | ChannelPosition::SideRight) => 1,
+            Some(ChannelPosition::BackLeft | ChannelPosition::BackRight | ChannelPosition::BackCenter) => 2,
+            Some(ChannelPosition::Lfe) => 3,
+            _ => 0,
+        };
+        self.push_group(kind, tag, positions, group);
+    }
+
+    fn push_group(&mut self, kind: ElementKind, tag: Option<u8>, positions: &[ChannelPosition], group: u8) {
         self.slots.push(Slot {
             kind,
             tag,
             channel: self.positions.len(),
+            group,
         });
         self.positions.extend_from_slice(positions);
+    }
+
+    /// The layout lists coupling channel elements.
+    pub(crate) fn coupling(&self) -> bool {
+        !self.cc.is_empty()
     }
 
     /// The layout of channel configuration `config` (Table 1.19), or `None` for configuration 0.
@@ -231,7 +250,7 @@ impl ProgramConfig {
                         _ => [Unknown, Unknown],
                     };
                     cpe_seen += 1;
-                    layout.push(ElementKind::Cpe, tag, &pair);
+                    layout.push_group(ElementKind::Cpe, tag, &pair, *group);
                 } else {
                     let pos = match (*group, sce_seen) {
                         (0, 0) => FrontCenter,
@@ -239,7 +258,7 @@ impl ProgramConfig {
                         _ => Unknown,
                     };
                     sce_seen += 1;
-                    layout.push(ElementKind::Sce, tag, &[pos]);
+                    layout.push_group(ElementKind::Sce, tag, &[pos], *group);
                 }
             }
         }
@@ -248,8 +267,7 @@ impl ProgramConfig {
             layout.push(ElementKind::Lfe, tag, &[Lfe]);
         }
         br.skip(4 * num_assoc as usize);
-        br.skip(5 * num_cc as usize);
-        layout.coupling = num_cc > 0;
+        layout.cc = (0..num_cc).map(|_| br.read(5) as u8).collect();
         br.byte_align();
         let comment_bytes = br.read(8) as usize;
         br.skip(8 * comment_bytes);
@@ -637,14 +655,7 @@ fn read_sampling_frequency(br: &mut BitReader<'_>) -> Result<(Option<u8>, u32), 
 
 fn write_pce(w: &mut BitWriter, pce: &ProgramConfig) {
     let slots = &pce.layout.slots;
-    let group_of = |s: &Slot| -> u8 {
-        match pce.layout.positions.get(s.channel) {
-            Some(ChannelPosition::SideLeft | ChannelPosition::SideRight) => 1,
-            Some(ChannelPosition::BackLeft | ChannelPosition::BackRight | ChannelPosition::BackCenter) => 2,
-            Some(ChannelPosition::Lfe) => 3,
-            _ => 0,
-        }
-    };
+    let group_of = |s: &Slot| -> u8 { s.group };
     let n = |g: u8| slots.iter().filter(|s| group_of(s) == g).count() as u32;
     w.write(u32::from(pce.element_instance_tag), 4);
     w.write(u32::from(pce.object_type), 2);
@@ -654,7 +665,7 @@ fn write_pce(w: &mut BitWriter, pce: &ProgramConfig) {
     w.write(n(2), 4);
     w.write(n(3), 2);
     w.write(0, 3); // num_assoc_data_elements
-    w.write(0, 4); // num_valid_cc_elements
+    w.write(pce.layout.cc.len().min(15) as u32, 4); // num_valid_cc_elements
     w.write(0, 3); // mono, stereo and matrix mixdown absent
     for g in 0..3 {
         for s in slots.iter().filter(|s| group_of(s) == g) {
@@ -665,6 +676,9 @@ fn write_pce(w: &mut BitWriter, pce: &ProgramConfig) {
     for s in slots.iter().filter(|s| group_of(s) == 3) {
         w.write(u32::from(s.tag.unwrap_or(0)), 4);
     }
+    for &cc in pce.layout.cc.iter().take(15) {
+        w.write(u32::from(cc), 5);
+    }
     // byte_alignment() relative to the start of the AudioSpecificConfig.
     let pad = (8 - w.len_bits() % 8) % 8;
     w.write(0, pad as u32);
@@ -674,6 +688,21 @@ fn write_pce(w: &mut BitWriter, pce: &ProgramConfig) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A program config element with 39 channels, several elements per group without a named
+    /// position, and a coupling channel element: written back with every element in its group
+    /// (fuzz finding: grouping by position put them all in the front group).
+    #[test]
+    fn large_program_config_round_trips() {
+        let bytes = [
+            0x11, 0x80, 0x10, 0x56, 0xe5, 0x00, 0x6c, 0x00, 0x08, 0xca, 0x31, 0x74, 0xad, 0xaf, 0x8c, 0xeb, 0x12, 0x10,
+            0x56, 0xe5, 0xd3, 0x8d, 0x73, 0x00,
+        ];
+        let c = AudioSpecificConfig::parse(&bytes).unwrap();
+        assert_eq!(c.channels(), 39);
+        let again = AudioSpecificConfig::parse(&c.to_bytes()).unwrap();
+        assert_eq!(again.layout, c.layout);
+    }
 
     #[test]
     fn parses_lc_stereo_44100() {

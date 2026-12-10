@@ -141,7 +141,7 @@ impl AacDecoder {
         let channels = layout.as_ref().map_or(0, |l| l.positions.len());
         let coupling = layout
             .as_ref()
-            .filter(|l| l.coupling)
+            .filter(|l| l.coupling())
             .map(|_| Box::new(Coupling::new(bands, channels)));
         Ok(Self {
             config: config.clone(),
@@ -395,7 +395,7 @@ impl AacDecoder {
             });
         }
         self.channels = (0..channels).map(|_| ChannelState::new()).collect();
-        if layout.coupling || self.coupling_next {
+        if layout.coupling() || self.coupling_next {
             self.coupling = Some(Box::new(Coupling::new(self.bands, channels)));
         }
         self.layout = Some(layout);
