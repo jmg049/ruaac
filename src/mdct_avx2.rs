@@ -2,13 +2,13 @@
 //!
 //! Same algorithm and tables as the baseline kernel, arranged for vectors:
 //! - pre-rotation: even inputs and reversed odd inputs are separated with shuffles;
-//! - first FFT pass: the bit-reversed gather and the three radix-2 stages with constant twiddles
-//!   run lane-parallel over eight chunks of eight points, whose inputs are contiguous for each
-//!   point position; an 8x8 transpose then stores each chunk;
-//! - the remaining stages run as radix-4 passes (two radix-2 stages each, half the loads and
-//!   stores), with a final radix-2 stage when the stage count is odd;
-//! - post-rotation and the interleaved store `u[2k] = re`, `u[M-1-2k] = im` handle a block and
-//!   its mirror together, so every load and store is a full vector.
+//! - first FFT pass: the bit-reversed gather and the three radix-2 stages with constant twiddles run lane-parallel over
+//!   eight chunks of eight points, whose inputs are contiguous for each point position; an 8x8 transpose then stores
+//!   each chunk;
+//! - the remaining stages run as radix-4 passes (two radix-2 stages each, half the loads and stores), with a final
+//!   radix-2 stage when the stage count is odd;
+//! - post-rotation and the interleaved store `u[2k] = re`, `u[M-1-2k] = im` handle a block and its mirror together, so
+//!   every load and store is a full vector.
 //!
 //! FMA rounds once where the baseline rounds twice, so the outputs differ from the baseline kernel
 //! by float rounding only (tested).

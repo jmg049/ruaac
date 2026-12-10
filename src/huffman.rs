@@ -84,15 +84,13 @@ pub(crate) const PAIR_NZ_SHIFT: u32 = 29;
 /// The leaf for codeword `index` of length `len`.
 ///
 /// `Kind::Index`: `len << 16 | index`. Spectral kinds:
-/// - bits 0..5: bits consumed, the code length plus one sign bit per nonzero magnitude of the
-///   unsigned books;
+/// - bits 0..5: bits consumed, the code length plus one sign bit per nonzero magnitude of the unsigned books;
 /// - bits 5..10: code length;
-/// - from bit [`VALUES_SHIFT`]: the values as unsigned digits, first value lowest: 2 bits each for
-///   4-tuples (`digit - 1` for books 1 and 2), 4 bits for books 5 and 6 (`digit - 4`), 5 bits for
-///   books 7 to 11;
+/// - from bit [`VALUES_SHIFT`]: the values as unsigned digits, first value lowest: 2 bits each for 4-tuples (`digit -
+///   1` for books 1 and 2), 4 bits for books 5 and 6 (`digit - 4`), 5 bits for books 7 to 11;
 /// - the codeword index, from [`QUAD_INDEX_SHIFT`] or [`PAIR_INDEX_SHIFT`];
-/// - a mask of the nonzero digits (bit `k` for value `k`), from [`QUAD_NZ_SHIFT`] or
-///   [`PAIR_NZ_SHIFT`]. Bit 31 stays clear: it marks links.
+/// - a mask of the nonzero digits (bit `k` for value `k`), from [`QUAD_NZ_SHIFT`] or [`PAIR_NZ_SHIFT`]. Bit 31 stays
+///   clear: it marks links.
 // Evaluated at compile time only (from `build`): an out-of-range index is a build error.
 #[allow(clippy::indexing_slicing)]
 const fn leaf(kind: Kind, index: u32, len: u32) -> u32 {
