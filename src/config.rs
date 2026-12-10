@@ -7,8 +7,9 @@ use crate::bits::{BitReader, BitWriter, PADDING};
 use crate::error::{ConfigError, Unsupported};
 use crate::tables::{SAMPLE_RATES, sampling_index_for_rate};
 
-/// Most output channels a decoder handles (7.1).
-pub const MAX_CHANNELS: usize = 8;
+/// Most output channels a stream can have: a program config element describes up to 15 front,
+/// 15 side and 15 back elements, each a channel pair, and 3 LFE channels.
+pub const MAX_CHANNELS: usize = 93;
 
 /// Samples per channel in one AAC-LC access unit.
 pub const FRAME_LENGTH: usize = 1024;
@@ -83,6 +84,8 @@ pub(crate) struct Slot {
 pub(crate) struct Layout {
     pub(crate) slots: Vec<Slot>,
     pub(crate) positions: Vec<ChannelPosition>,
+    /// The program config element lists coupling channel elements.
+    pub(crate) coupling: bool,
 }
 
 impl Layout {
@@ -246,6 +249,7 @@ impl ProgramConfig {
         }
         br.skip(4 * num_assoc as usize);
         br.skip(5 * num_cc as usize);
+        layout.coupling = num_cc > 0;
         br.byte_align();
         let comment_bytes = br.read(8) as usize;
         br.skip(8 * comment_bytes);

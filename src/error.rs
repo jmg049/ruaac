@@ -13,8 +13,6 @@ pub enum Unsupported {
     FrameLength960,
     /// Channel configuration 13 (22.2) or a reserved configuration.
     ChannelConfiguration(u8),
-    /// A coupling channel element (CCE).
-    CouplingChannel,
     /// Main-profile prediction or long-term prediction data in an individual channel stream.
     Prediction,
     /// SSR gain control data.
@@ -29,7 +27,6 @@ impl fmt::Display for Unsupported {
             Unsupported::ObjectType(t) => write!(f, "audio object type {t} is not supported (AAC-LC only)"),
             Unsupported::FrameLength960 => f.write_str("960-sample frames are not supported"),
             Unsupported::ChannelConfiguration(c) => write!(f, "channel configuration {c} is not supported"),
-            Unsupported::CouplingChannel => f.write_str("coupling channel elements are not supported"),
             Unsupported::Prediction => f.write_str("prediction data (AAC Main or LTP) is not supported"),
             Unsupported::GainControl => f.write_str("gain control data (AAC SSR) is not supported"),
             Unsupported::CoreCoder => f.write_str("scalable or core-coder configurations are not supported"),

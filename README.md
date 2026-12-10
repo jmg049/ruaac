@@ -14,10 +14,11 @@ for raw access units: the payload of an MP4 sample or an ADTS frame. No C, no FF
 
 - Decodes AAC-LC completely: single channel, channel pair and LFE elements, every window sequence
   and both window shapes, all eleven spectral codebooks with escapes, pulse data, TNS, mid/side
-  and intensity stereo, perceptual noise substitution, and channel layouts up to 7.1 (channel
-  configurations 1 to 7, 11, 12 and 14, or a program config element).
+  and intensity stereo, perceptual noise substitution, coupling channel elements (dependent and
+  independent switching), and channel configurations 1 to 7, 11, 12 and 14 or a program config
+  element with up to 93 channels.
 - HE-AAC (SBR, PS) streams decode as their AAC-LC core at the core sampling rate, and the decoder
-  reports that SBR data was present and not applied. Coupling channel elements, AAC Main, LTP, SSR,
+  reports that SBR data was present and not applied. AAC Main, LTP, SSR,
   960-sample frames and the error-resilient and low-delay object types return an `Unsupported`
   error.
 - Containers are not this crate's business: MP4/M4A, ADTS and CAF parsing belong to the caller
@@ -138,7 +139,8 @@ of 5, `examples/encode_adts`), ffmpeg's encoder 7.2 s (one thread).
 
 Checked against the ISO/IEC 14496-26 conformance bitstreams (the free `compressedMp4` and
 `referencesWav` packages; not committed, see `tests/conformance.rs`): every AAC-LC stream with
-1024-sample frames, eight channels or fewer and no coupling channels decodes, and those with
+1024-sample frames decodes, including the coupling channel streams (al07) and the 48-channel
+streams (al08), and those with
 reference waveforms meet the standard's 16-bit accuracy criteria with large margins (RMS error
 about 3.5e-8 of full scale against a limit of 8.8e-6). The two PNS streams match ffmpeg instead,
 as explained above.

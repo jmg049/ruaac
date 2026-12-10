@@ -66,8 +66,9 @@
 //! stream, fill and program config elements, all window sequences and both window shapes, the
 //! eleven spectral codebooks with escapes, pulse data, TNS, mid/side and intensity stereo,
 //! perceptual noise substitution, and channel configurations 1 to 7, 11, 12 and 14 or a program
-//! config element, up to eight channels. Coupling channel elements, AAC Main prediction, LTP, SSR
-//! and the error-resilient and low-delay object types return [`Unsupported`] errors.
+//! config element with up to [`MAX_CHANNELS`] channels, and coupling channel elements. AAC Main
+//! prediction, LTP, SSR and the error-resilient and low-delay object types return
+//! [`Unsupported`] errors.
 //!
 //! HE-AAC (SBR and PS) streams decode as their AAC-LC core at the core sampling rate. The config
 //! ([`AudioSpecificConfig::sbr`]) and each decoded frame ([`FrameInfo::sbr`]) report that SBR data is

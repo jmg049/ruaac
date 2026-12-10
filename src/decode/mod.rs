@@ -6,6 +6,7 @@
 //! ([`synth`]) straight into the caller's output. An SBR decoder will plug in after the filterbank,
 //! fed from the FIL elements' extension payloads that [`AacDecoder::decode`] already locates.
 
+mod coupling;
 mod ics;
 mod spectral;
 mod synth;
@@ -14,6 +15,7 @@ pub(crate) mod tools;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
+use self::coupling::Cce;
 use self::ics::{BANDS, Ics, IcsInfo};
 use self::synth::{ChannelState, Synth};
 use self::tools::{MsMask, Noise};
@@ -21,7 +23,7 @@ use crate::bits::{BitReader, PADDING};
 use crate::config::{
     AudioSpecificConfig, ChannelPosition, ElementKind, FRAME_LENGTH, Layout, ProgramConfig, SbrSignal,
 };
-use crate::error::{ConfigError, DecodeError, Unsupported};
+use crate::error::{ConfigError, DecodeError};
 use crate::tables::{BAND_LAYOUTS, BandLayout};
 
 /// Access units to decode and discard before the target after a seek and [`AacDecoder::reset`].
@@ -84,6 +86,33 @@ pub struct AacDecoder {
     noise_saved: Box<[u32; BANDS]>,
     synth: Box<Synth>,
     channels: Vec<ChannelState>,
+    /// State of the decode with coupling channels (streams whose program config element lists
+    /// them, or that carried one), which holds every channel's spectrum until the end of the
+    /// access unit.
+    coupling: Option<Box<Coupling>>,
+    /// A coupling channel appeared without a program config element listing one: decode with
+    /// coupling from the next access unit.
+    coupling_next: bool,
+}
+
+/// Spectra and coupling channels of one access unit, for the decode with coupling.
+struct Coupling {
+    /// The spectrum of each output channel.
+    store: Vec<Box<Ics>>,
+    /// The access unit's channel elements in bitstream order: kind, instance tag, first channel.
+    elements: Vec<(ElementKind, u8, usize)>,
+    /// Coupling channel elements by instance tag (created when first seen).
+    cce: Vec<Option<Box<Cce>>>,
+}
+
+impl Coupling {
+    fn new(bands: &'static BandLayout, channels: usize) -> Self {
+        Self {
+            store: (0..channels).map(|_| Box::new(Ics::new(bands))).collect(),
+            elements: Vec::with_capacity(channels),
+            cce: (0..16).map(|_| None).collect(),
+        }
+    }
 }
 
 impl AacDecoder {
@@ -110,6 +139,10 @@ impl AacDecoder {
             .ok_or(ConfigError::InvalidSampleRate)?;
         let layout = config.layout.clone();
         let channels = layout.as_ref().map_or(0, |l| l.positions.len());
+        let coupling = layout
+            .as_ref()
+            .filter(|l| l.coupling)
+            .map(|_| Box::new(Coupling::new(bands, channels)));
         Ok(Self {
             config: config.clone(),
             bands,
@@ -124,6 +157,8 @@ impl AacDecoder {
             noise_saved: Box::new([0; BANDS]),
             synth: Box::new(Synth::new()),
             channels: (0..channels).map(|_| ChannelState::new()).collect(),
+            coupling,
+            coupling_next: false,
         })
     }
 
@@ -164,6 +199,11 @@ impl AacDecoder {
         for c in &mut self.channels {
             c.reset();
         }
+        if let Some(cp) = &mut self.coupling {
+            for cce in cp.cce.iter_mut().flatten() {
+                cce.state.reset();
+            }
+        }
         self.noise = Noise { state: Noise::SEED };
     }
 
@@ -177,7 +217,7 @@ impl AacDecoder {
     /// [`DecodeError::OutputTooSmall`] if `out` is too short; [`DecodeError::Truncated`],
     /// [`DecodeError::Malformed`] or [`DecodeError::LayoutMismatch`] for a damaged or inconsistent
     /// access unit; [`DecodeError::MissingLayout`] for channel configuration 0 before any program
-    /// config element; [`DecodeError::Unsupported`] for coupling channels, prediction or gain
+    /// config element; [`DecodeError::Unsupported`] for prediction or gain
     /// control. After an error the contents of `out` are unspecified and the decoder can continue
     /// with the next access unit.
     ///
@@ -205,7 +245,17 @@ impl AacDecoder {
         self.buf.extend_from_slice(access_unit);
         self.buf.resize(access_unit.len() + PADDING, 0);
         let buf = core::mem::take(&mut self.buf);
-        let result = self.decode_block(&buf, access_unit.len(), out);
+        if self.coupling_next && self.coupling.is_none() && !self.channels.is_empty() {
+            self.coupling = Some(Box::new(Coupling::new(self.bands, self.channels.len())));
+        }
+        let result = match self.coupling.take() {
+            None => self.decode_block(&buf, access_unit.len(), out),
+            Some(mut cp) => {
+                let r = self.decode_block_coupled(&buf, access_unit.len(), out, &mut cp);
+                self.coupling = Some(cp);
+                r
+            },
+        };
         self.buf = buf;
         result
     }
@@ -217,7 +267,7 @@ impl AacDecoder {
             _ => SbrStatus::Absent,
         };
         let mut seen = [0usize; 3];
-        let mut filled = 0u32;
+        let mut filled = 0u128;
         loop {
             if br.overrun() {
                 return Err(DecodeError::Truncated);
@@ -247,19 +297,15 @@ impl AacDecoder {
                     self.output(1, ch + 1, out)?;
                     filled |= 3 << ch;
                 },
-                ID_CCE => return Err(Unsupported::CouplingChannel.into()),
-                ID_DSE => {
-                    br.skip(4);
-                    let align = br.bit();
-                    let mut count = br.read(8) as usize;
-                    if count == 255 {
-                        count += br.read(8) as usize;
-                    }
-                    if align {
-                        br.byte_align();
-                    }
-                    br.skip(8 * count);
+                ID_CCE => {
+                    // Not listed by a program config element: read it to stay in step, and
+                    // decode with coupling from the next access unit.
+                    br.skip(4); // element_instance_tag
+                    let mut cce = Cce::new(self.bands);
+                    cce.read(&mut br, self.bands)?;
+                    self.coupling_next = true;
                 },
+                ID_DSE => skip_data_stream(&mut br),
                 ID_PCE => {
                     let pce = ProgramConfig::read(&mut br).map_err(|e| match e {
                         ConfigError::Truncated => DecodeError::Truncated,
@@ -269,20 +315,7 @@ impl AacDecoder {
                         self.adopt_layout(pce.layout, out.len())?;
                     }
                 },
-                ID_FIL => {
-                    let mut count = br.read(4) as usize;
-                    if count == 15 {
-                        count += br.read(8) as usize;
-                        count -= 1;
-                    }
-                    if count > 0 {
-                        let ext = br.peek(4);
-                        if ext == EXT_SBR_DATA || ext == EXT_SBR_DATA_CRC {
-                            sbr = SbrStatus::NotDecoded;
-                        }
-                    }
-                    br.skip(8 * count);
-                },
+                ID_FIL => read_fill(&mut br, &mut sbr),
                 _ => {
                     debug_assert_eq!(id, ID_END);
                     break;
@@ -317,42 +350,16 @@ impl AacDecoder {
 
     /// Reads a channel pair element after its tag and applies the stereo tools.
     fn read_pair(&mut self, br: &mut BitReader<'_>) -> Result<(), DecodeError> {
-        let common = br.bit();
         let [l, r] = &mut self.ics;
-        self.ms.present = 0;
-        let mut info = None;
-        if common {
-            let i = IcsInfo::read(br, self.bands)?;
-            self.ms.present = br.read(2) as u8;
-            if self.ms.present == 3 {
-                return Err(DecodeError::Malformed("reserved ms_mask_present value 3"));
-            }
-            if self.ms.present == 1 {
-                for g in 0..i.num_groups {
-                    for sfb in 0..i.max_sfb {
-                        if let Some(u) = self.ms.used.get_mut(g * ics::GROUP_STRIDE + sfb) {
-                            *u = br.bit();
-                        }
-                    }
-                }
-            }
-            info = Some(i);
-        }
-        l.read(br, self.bands, info)?;
-        r.read(br, self.bands, info)?;
-        tools::pns(l, &mut self.noise, &mut self.noise_saved, None);
-        if common {
-            tools::pns(r, &mut self.noise, &mut self.noise_saved, Some((l, &self.ms)));
-            tools::mid_side(l, r, &self.ms);
-            tools::intensity(l, r, &self.ms);
-        } else {
-            tools::pns(r, &mut self.noise, &mut self.noise_saved, None);
-            let off = MsMask {
-                present: 0,
-                used: [false; BANDS],
-            };
-            tools::intensity(l, r, &off);
-        }
+        read_pair_into(
+            br,
+            self.bands,
+            l,
+            r,
+            &mut self.ms,
+            &mut self.noise,
+            &mut self.noise_saved,
+        )?;
         tools::tns(l);
         tools::tns(r);
         Ok(())
@@ -388,6 +395,9 @@ impl AacDecoder {
             });
         }
         self.channels = (0..channels).map(|_| ChannelState::new()).collect();
+        if layout.coupling || self.coupling_next {
+            self.coupling = Some(Box::new(Coupling::new(self.bands, channels)));
+        }
         self.layout = Some(layout);
         Ok(())
     }
@@ -407,6 +417,251 @@ impl AacDecoder {
         self.synth.run(ics, state, dst);
         Ok(())
     }
+}
+
+/// Skips a data stream element after its id.
+fn skip_data_stream(br: &mut BitReader<'_>) {
+    br.skip(4);
+    let align = br.bit();
+    let mut count = br.read(8) as usize;
+    if count == 255 {
+        count += br.read(8) as usize;
+    }
+    if align {
+        br.byte_align();
+    }
+    br.skip(8 * count);
+}
+
+/// Skips a fill element after its id, noting SBR data in `sbr`.
+fn read_fill(br: &mut BitReader<'_>, sbr: &mut SbrStatus) {
+    let mut count = br.read(4) as usize;
+    if count == 15 {
+        count += br.read(8) as usize;
+        count -= 1;
+    }
+    if count > 0 {
+        let ext = br.peek(4);
+        if ext == EXT_SBR_DATA || ext == EXT_SBR_DATA_CRC {
+            *sbr = SbrStatus::NotDecoded;
+        }
+    }
+    br.skip(8 * count);
+}
+
+/// Reads a channel pair element after its tag into `l` and `r` and applies PNS, mid/side and
+/// intensity stereo (TNS is left to the caller).
+fn read_pair_into(
+    br: &mut BitReader<'_>,
+    bands: &'static BandLayout,
+    l: &mut Ics,
+    r: &mut Ics,
+    ms: &mut MsMask,
+    noise: &mut Noise,
+    noise_saved: &mut [u32; BANDS],
+) -> Result<(), DecodeError> {
+    let common = br.bit();
+    ms.present = 0;
+    let mut info = None;
+    if common {
+        let i = IcsInfo::read(br, bands)?;
+        ms.present = br.read(2) as u8;
+        if ms.present == 3 {
+            return Err(DecodeError::Malformed("reserved ms_mask_present value 3"));
+        }
+        if ms.present == 1 {
+            for g in 0..i.num_groups {
+                for sfb in 0..i.max_sfb {
+                    if let Some(u) = ms.used.get_mut(g * ics::GROUP_STRIDE + sfb) {
+                        *u = br.bit();
+                    }
+                }
+            }
+        }
+        info = Some(i);
+    }
+    l.read(br, bands, info)?;
+    r.read(br, bands, info)?;
+    tools::pns(l, noise, noise_saved, None);
+    if common {
+        tools::pns(r, noise, noise_saved, Some((l, ms)));
+        tools::mid_side(l, r, ms);
+        tools::intensity(l, r, ms);
+    } else {
+        tools::pns(r, noise, noise_saved, None);
+        let off = MsMask {
+            present: 0,
+            used: [false; BANDS],
+        };
+        tools::intensity(l, r, &off);
+    }
+    Ok(())
+}
+
+impl AacDecoder {
+    /// [`decode_block`](Self::decode_block) for streams with coupling channels: every channel's
+    /// spectrum is kept until the end of the access unit; then each coupling channel is filtered
+    /// (TNS) and, if independently switched, synthesised; then each channel takes its dependent
+    /// coupling before and after its TNS, is synthesised, and takes its independent coupling.
+    fn decode_block_coupled(
+        &mut self,
+        buf: &[u8],
+        len: usize,
+        out: &mut [f32],
+        cp: &mut Coupling,
+    ) -> Result<FrameInfo, DecodeError> {
+        let mut br = BitReader::new(buf, len).ok_or(DecodeError::Truncated)?;
+        let mut sbr = match self.config.sbr {
+            SbrSignal::Present { .. } => SbrStatus::NotDecoded,
+            _ => SbrStatus::Absent,
+        };
+        let mut seen = [0usize; 3];
+        let mut filled = 0u128;
+        cp.elements.clear();
+        for cce in cp.cce.iter_mut().flatten() {
+            cce.present = false;
+        }
+        loop {
+            if br.overrun() {
+                return Err(DecodeError::Truncated);
+            }
+            let id = br.read(3);
+            match id {
+                ID_SCE | ID_LFE => {
+                    let tag = br.read(4) as u8;
+                    let kind = if id == ID_SCE {
+                        ElementKind::Sce
+                    } else {
+                        ElementKind::Lfe
+                    };
+                    let ch = self.slot(kind, tag, &mut seen)?;
+                    let a = cp.store.get_mut(ch).ok_or(DecodeError::LayoutMismatch)?;
+                    a.read(&mut br, self.bands, None)?;
+                    tools::pns(a, &mut self.noise, &mut self.noise_saved, None);
+                    cp.elements.push((kind, tag, ch));
+                    filled |= 1 << ch;
+                },
+                ID_CPE => {
+                    let tag = br.read(4) as u8;
+                    let ch = self.slot(ElementKind::Cpe, tag, &mut seen)?;
+                    let pair = cp.store.get_mut(ch..ch + 2).ok_or(DecodeError::LayoutMismatch)?;
+                    let [l, r] = pair else {
+                        return Err(DecodeError::LayoutMismatch);
+                    };
+                    read_pair_into(
+                        &mut br,
+                        self.bands,
+                        l,
+                        r,
+                        &mut self.ms,
+                        &mut self.noise,
+                        &mut self.noise_saved,
+                    )?;
+                    cp.elements.push((ElementKind::Cpe, tag, ch));
+                    filled |= 3 << ch;
+                },
+                ID_CCE => {
+                    let tag = usize::from(br.read(4) as u8);
+                    let slot = cp.cce.get_mut(tag).ok_or(DecodeError::LayoutMismatch)?;
+                    let cce = slot.get_or_insert_with(|| Box::new(Cce::new(self.bands)));
+                    if cce.present {
+                        return Err(DecodeError::Malformed("coupling channel element repeated"));
+                    }
+                    cce.read(&mut br, self.bands)?;
+                    tools::pns(&mut cce.ics, &mut self.noise, &mut self.noise_saved, None);
+                },
+                ID_DSE => skip_data_stream(&mut br),
+                ID_PCE => {
+                    ProgramConfig::read(&mut br).map_err(|e| match e {
+                        ConfigError::Truncated => DecodeError::Truncated,
+                        _ => DecodeError::Malformed("invalid program config element"),
+                    })?;
+                },
+                ID_FIL => read_fill(&mut br, &mut sbr),
+                _ => break,
+            }
+        }
+        if br.overrun() {
+            return Err(DecodeError::Truncated);
+        }
+        let channels = self.channels.len();
+        if channels == 0 {
+            return Err(DecodeError::MissingLayout);
+        }
+        for cce in cp.cce.iter_mut().flatten().filter(|c| c.present) {
+            tools::tns(&mut cce.ics);
+            if cce.independent {
+                self.synth.run(&cce.ics, &mut cce.state, &mut cce.time);
+            }
+        }
+        // Coupling, TNS and synthesis per channel.
+        for e in 0..cp.elements.len() {
+            let Some(&(kind, tag, first)) = cp.elements.get(e) else {
+                continue;
+            };
+            let count = if kind == ElementKind::Cpe { 2 } else { 1 };
+            for j in 0..count {
+                let ch = first + j;
+                let Coupling { store, cce, .. } = &mut *cp;
+                let ics = store.get_mut(ch).ok_or(DecodeError::LayoutMismatch)?;
+                for after_tns in [false, true] {
+                    if after_tns {
+                        tools::tns(ics);
+                    }
+                    for c in cce
+                        .iter()
+                        .flatten()
+                        .filter(|c| c.present && !c.independent && c.after_tns == after_tns)
+                    {
+                        for list in target_lists(c, kind, tag, j) {
+                            coupling::add_spectrum(c, list, ics);
+                        }
+                    }
+                }
+                let state = self.channels.get_mut(ch).ok_or(DecodeError::LayoutMismatch)?;
+                let given = out.len();
+                let dst: &mut [f32; FRAME_LENGTH] = out
+                    .get_mut(ch * FRAME_LENGTH..(ch + 1) * FRAME_LENGTH)
+                    .and_then(|s| s.try_into().ok())
+                    .ok_or(DecodeError::OutputTooSmall {
+                        needed: (ch + 1) * FRAME_LENGTH,
+                        given,
+                    })?;
+                self.synth.run(ics, state, dst);
+                for c in cce.iter().flatten().filter(|c| c.present && c.independent) {
+                    for list in target_lists(c, kind, tag, j) {
+                        coupling::add_time(c, list, dst);
+                    }
+                }
+            }
+        }
+        for ch in 0..channels {
+            if filled & (1 << ch) == 0 {
+                if let Some(dst) = out.get_mut(ch * FRAME_LENGTH..(ch + 1) * FRAME_LENGTH) {
+                    dst.fill(0.0);
+                }
+                if let Some(state) = self.channels.get_mut(ch) {
+                    state.reset();
+                }
+            }
+        }
+        Ok(FrameInfo {
+            samples: FRAME_LENGTH,
+            channels,
+            sample_rate: self.config.sample_rate,
+            sbr,
+        })
+    }
+}
+
+/// The gain lists coupling channel `c` applies to channel `j` (0 or 1) of the element `kind`
+/// with instance tag `tag`.
+fn target_lists(c: &Cce, kind: ElementKind, tag: u8, j: usize) -> impl Iterator<Item = usize> + '_ {
+    c.targets.iter().take(c.num_targets).filter_map(move |t| {
+        let matches = kind != ElementKind::Lfe && t.is_cpe == (kind == ElementKind::Cpe) && t.tag == tag;
+        let list = if j == 0 { t.left } else { t.right };
+        list.filter(|_| matches).map(usize::from)
+    })
 }
 
 #[cfg(test)]
@@ -455,16 +710,71 @@ mod tests {
         }
     }
 
+    /// An empty single channel element followed by `count` coupling channel elements with tag 0
+    /// (independently switched or not) that target it with an empty spectrum, then END.
+    fn sce_with_cce(independent: bool, count: usize) -> Vec<u8> {
+        let mut w = crate::bits::BitWriter::new();
+        let empty_ics = |w: &mut crate::bits::BitWriter| {
+            w.write(100, 8); // global_gain
+            w.write(0, 1); // ics_reserved_bit
+            w.write(0, 2); // ONLY_LONG
+            w.write(0, 1); // sine
+            w.write(0, 6); // max_sfb
+            w.write(0, 1); // predictor_data_present
+            w.write(0, 3); // pulse, tns, gain control
+        };
+        w.write(ID_SCE, 3);
+        w.write(0, 4);
+        empty_ics(&mut w);
+        for _ in 0..count {
+            w.write(ID_CCE, 3);
+            w.write(0, 4); // tag
+            w.write(u32::from(independent), 1);
+            w.write(0, 3); // one coupled element
+            w.write(0, 1); // a single channel element
+            w.write(0, 4); // with tag 0
+            w.write(0, 1); // cc_domain
+            w.write(0, 1); // gain_element_sign
+            w.write(0, 2); // gain_element_scale
+            empty_ics(&mut w);
+        }
+        w.write(ID_END, 3);
+        w.finish()
+    }
+
     #[test]
-    fn rejects_coupling_channel_element() {
+    fn coupling_channel_without_program_config() {
+        let config = AudioSpecificConfig::from_adts(1, 3, 1).unwrap();
+        for independent in [false, true] {
+            let mut dec = AacDecoder::new(&config).unwrap();
+            let mut pcm = vec![1.0f32; FRAME_LENGTH];
+            let au = sce_with_cce(independent, 1);
+            // The first access unit reads the coupling channel and switches the decoder over.
+            dec.decode(&au, &mut pcm).unwrap();
+            assert!(dec.coupling_next && dec.coupling.is_none());
+            for _ in 0..3 {
+                pcm.fill(1.0);
+                dec.decode(&au, &mut pcm).unwrap();
+                assert!(dec.coupling.is_some());
+                assert!(pcm.iter().all(|&v| v == 0.0));
+            }
+            dec.reset();
+            dec.decode(&au, &mut pcm).unwrap();
+        }
+    }
+
+    #[test]
+    fn rejects_repeated_coupling_channel() {
         let config = AudioSpecificConfig::from_adts(1, 3, 1).unwrap();
         let mut dec = AacDecoder::new(&config).unwrap();
         let mut pcm = vec![0.0f32; FRAME_LENGTH];
-        // id 2 (CCE)
+        dec.decode(&sce_with_cce(false, 1), &mut pcm).unwrap();
         assert_eq!(
-            dec.decode(&[0x40, 0, 0, 0], &mut pcm),
-            Err(DecodeError::Unsupported(Unsupported::CouplingChannel))
+            dec.decode(&sce_with_cce(false, 2), &mut pcm),
+            Err(DecodeError::Malformed("coupling channel element repeated"))
         );
+        // The decoder carries on.
+        dec.decode(&sce_with_cce(false, 1), &mut pcm).unwrap();
     }
 
     #[test]

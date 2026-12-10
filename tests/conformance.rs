@@ -8,7 +8,7 @@
 //! match ffmpeg, whose noise generator ruaac shares, and al03 (window sequence transitions without
 //! the usual start and stop windows) matches only the reference, because ffmpeg adapts its windows
 //! where the standard does not. Streams that use features ruaac does not implement (960-sample
-//! frames, coupling channel elements, more than eight channels) are listed, not failed.
+//! frames) are listed, not failed.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
@@ -121,7 +121,14 @@ fn compare_reference(dir: &std::path::Path, name: &str, channels: usize, ours: &
                 f.starts_with(&format!("{stem}_")) && f.ends_with(".wav") && f.len() == stem.len() + 8
             })
             .collect();
-        per.sort();
+        // Decoder output order: front, side, back, then LFE channels, each numbered in order.
+        let rank = |p: &std::path::PathBuf| {
+            let f = p.file_name().unwrap().to_string_lossy().to_string();
+            let tail = &f[stem.len() + 1..f.len() - 4];
+            let group = "fsbl".find(&tail[..1]).unwrap_or(4);
+            (group, tail[1..].parse::<u32>().unwrap_or(0))
+        };
+        per.sort_by_key(rank);
         if per.is_empty() {
             return None;
         }
@@ -135,39 +142,35 @@ fn compare_reference(dir: &std::path::Path, name: &str, channels: usize, ours: &
     let frames = ours.len() / channels;
     let ch_of = |c: usize| -> Vec<f32> { (0..frames).map(|n| ours[n * channels + c]).collect() };
     let mine: Vec<Vec<f32>> = (0..channels).map(ch_of).collect();
-    // Match channels and offset on the first reference channel's energy.
+    // The offset into ruaac's output: searched on the loudest reference channel; reference
+    // channel k is output channel k.
+    let loud = (0..channels)
+        .max_by(|&a, &b| {
+            let e = |c: usize| refs[c].iter().map(|v| f64::from(*v).powi(2)).sum::<f64>();
+            e(a).total_cmp(&e(b))
+        })
+        .unwrap();
+    let err = |c: usize, off: usize| -> (f64, f32) {
+        let (m, r) = (&mine[c], &refs[c]);
+        let n = r.len().min(m.len().saturating_sub(off));
+        let mut e = 0.0f64;
+        let mut mx = 0.0f32;
+        for i in 0..n {
+            let d = m[off + i] - r[i];
+            e += f64::from(d) * f64::from(d);
+            mx = mx.max(d.abs());
+        }
+        ((e / n.max(1) as f64).sqrt(), mx)
+    };
+    let offset_found = (0..=2048usize.min(mine[loud].len()))
+        .min_by(|&a, &b| err(loud, a).0.total_cmp(&err(loud, b).0))
+        .unwrap();
     let mut worst_rms = 0.0f64;
     let mut worst_max = 0.0f32;
-    let mut used = vec![false; channels];
-    let mut offset_found = 0;
-    for r in &refs {
-        let mut best = (f64::INFINITY, 0usize, 0usize, 0.0f32);
-        for (c, m) in mine.iter().enumerate() {
-            if used[c] {
-                continue;
-            }
-            for off in 0..=2048usize.min(m.len()) {
-                let n = r.len().min(m.len() - off);
-                if n == 0 {
-                    continue;
-                }
-                let mut e = 0.0f64;
-                let mut mx = 0.0f32;
-                for i in 0..n {
-                    let d = m[off + i] - r[i];
-                    e += (d as f64) * (d as f64);
-                    mx = mx.max(d.abs());
-                }
-                let rms = (e / n as f64).sqrt();
-                if rms < best.0 {
-                    best = (rms, c, off, mx);
-                }
-            }
-        }
-        used[best.1] = true;
-        offset_found = best.2;
-        worst_rms = worst_rms.max(best.0);
-        worst_max = worst_max.max(best.3);
+    for c in 0..channels {
+        let (rms, mx) = err(c, offset_found);
+        worst_rms = worst_rms.max(rms);
+        worst_max = worst_max.max(mx);
     }
     let rms_limit = 2f64.powi(-15) / 12f64.sqrt();
     let pass = worst_rms <= rms_limit && worst_max <= 2f32.powi(-14);
