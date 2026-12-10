@@ -51,6 +51,22 @@ pub(crate) struct BandModel {
     /// over its line count, so with every Bark weighted alike the bit-optimal noise-to-mask ratio
     /// grows with the lines per Bark: narrow low bands get less noise, wide high bands more.
     pub(crate) nmr_weight: Vec<f32>,
+    /// Width of each band in Bark: its weight in the rate-distortion refinement, so that every
+    /// part of the spectrum counts by its critical-band width.
+    pub(crate) bark_width: Vec<f32>,
+    /// `1 / log2(n)` for band widths `n` (lines times windows) up to 1024.
+    inv_log2: Vec<f32>,
+}
+
+impl BandModel {
+    /// `1 / log2(width)`, from the table for integer widths.
+    #[inline]
+    fn inv_log2_width(&self, width: f32) -> f32 {
+        match self.inv_log2.get(width as usize) {
+            Some(&v) if v > 0.0 && (width as usize) as f32 == width => v,
+            _ => 1.0 / fmath::log2f(width),
+        }
+    }
 }
 
 impl BandModel {
@@ -90,6 +106,13 @@ impl BandModel {
                 (full_scale * fmath::pow(10.0, (lowest - FULL_SCALE_SPL) / 10.0)) as f32
             })
             .collect();
+        let bark_width: Vec<f32> = edges
+            .windows(2)
+            .map(|w| {
+                let (a, b) = edge_pair(w);
+                (bark(b * hz_per_bin) - bark(a * hz_per_bin)).max(1e-3) as f32
+            })
+            .collect();
         let density: Vec<f64> = edges
             .windows(2)
             .map(|w| {
@@ -103,11 +126,16 @@ impl BandModel {
             .iter()
             .map(|&d| fmath::pow(10.0, fmath::log10(d) - mean_log) as f32)
             .collect();
+        let inv_log2 = (0..=1024u32)
+            .map(|n| if n >= 2 { 1.0 / fmath::log2f(n as f32) } else { 0.0 })
+            .collect();
         Self {
+            inv_log2,
             spread,
             ath,
             num_swb,
             nmr_weight,
+            bark_width,
         }
     }
 }
@@ -201,7 +229,7 @@ pub(crate) fn thresholds(
         let peak = band_peak.get(i).copied().unwrap_or(0.0);
         // Tonality from the peak-to-mean ratio: 0 for a flat band, 1 for a single line.
         let tonality = if e > 0.0 && peak > 0.0 {
-            (fmath::log2f(peak * width / e) / fmath::log2f(width)).clamp(0.0, 1.0)
+            (fmath::log2f(peak * width / e) * model.inv_log2_width(width)).clamp(0.0, 1.0)
         } else {
             0.0
         };

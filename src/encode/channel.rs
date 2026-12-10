@@ -55,14 +55,9 @@ fn ms_mode(f: &ChannelFrame) -> u32 {
     }
 }
 
-/// Bits of section data, scalefactors and spectral data from the last [`quantise_channel`].
-pub(super) fn channel_payload_bits(f: &ChannelFrame, _bands: &BandLayout) -> u32 {
-    f.payload_bits
-}
-
-/// Quantises the channel with every band's predicted scalefactor plus `offset`, enforces the
-/// scalefactor difference limit of 60 between coded bands, chooses codebooks and sections, and
-/// records the exact payload size.
+/// Chooses every band's scalefactor for `offset` by its noise target (and its PNS use), keeping
+/// the choice in `f.anchor`; with `finish`, quantises and codes the channel with them
+/// ([`finish_channel`]).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn quantise_channel(
     steps: &StepTable,
@@ -72,7 +67,7 @@ pub(super) fn quantise_channel(
     ath_scale: f32,
     f: &mut ChannelFrame,
     offset: i32,
-    _scratch: &mut [i32],
+    finish: bool,
 ) {
     let edges = layout_edges(bands, f.is_short());
     // Each band's scalefactor: the coarsest whose actual quantisation error stays within the
@@ -104,8 +99,9 @@ pub(super) fn quantise_channel(
                 *n = pns;
             }
             if pns {
-                if let (Some(v), Some(nrg)) = (f.sf.get_mut(i), f.noise_nrg.get_mut(i)) {
+                if let (Some(v), Some(nrg), Some(a)) = (f.sf.get_mut(i), f.noise_nrg.get_mut(i), f.anchor.get_mut(i)) {
                     *v = -1;
+                    *a = -1;
                     *nrg = crate::fmath::ceilf(2.0 * crate::fmath::log2f(energy) - 0.5) as i32;
                 }
                 continue;
@@ -128,22 +124,35 @@ pub(super) fn quantise_channel(
                 }
                 s
             };
-            if let Some(v) = f.sf.get_mut(i) {
+            if let (Some(v), Some(a)) = (f.sf.get_mut(i), f.anchor.get_mut(i)) {
                 *v = s;
+                *a = s;
             }
         }
         window += glen;
     }
+    if finish {
+        finish_channel(steps, edges, f);
+    }
+}
+
+/// Quantises the channel with the scalefactors in `f.sf`, enforces the scalefactor difference
+/// limit of 60 between coded bands, chooses codebooks and sections, and records the payload size.
+pub(super) fn finish_channel(steps: &StepTable, edges: &[u16], f: &mut ChannelFrame) {
     // Quantise, then enforce the difference limit by raising scalefactors (coarser is always
     // representable); a band that becomes all zero leaves the chain, so repeat until stable.
+    let mut stable = false;
     for _ in 0..4 {
         let mut changed_to_zero = false;
         quantise_all(steps, edges, f, &mut changed_to_zero);
         if !limit_differences(f) && !changed_to_zero {
+            stable = true;
             break;
         }
     }
-    quantise_all(steps, edges, f, &mut false);
+    if !stable {
+        quantise_all(steps, edges, f, &mut false);
+    }
     // Any remaining violation (pathological input): zero the offending bands.
     let mut prev: Option<i32> = None;
     for g in 0..f.num_groups {
@@ -165,6 +174,226 @@ pub(super) fn quantise_channel(
     choose_books(edges, f);
 }
 
+/// Candidates of each band in [`measure_candidates`]: its noise-target scalefactor, up to
+/// [`RD_FINER`] finer and up to [`RD_COARSER`] coarser.
+pub(super) const RD_FINER: i32 = 2;
+pub(super) const RD_COARSER: i32 = 6;
+const RD_CANDIDATES: usize = (RD_FINER + RD_COARSER + 1) as usize;
+/// Candidates of each band the next band's choice may follow (the cheapest ones).
+const RD_BEAM: usize = 3;
+
+/// Bits of the scalefactor codeword of each difference `d` at `(d + 256) & 511`; infinite beyond
+/// the codebook's range of +-60. (Evaluated at compile time, where an index out of range would
+/// fail the build.)
+#[allow(clippy::indexing_slicing)]
+static SF_DIFF_BITS: [f32; 512] = {
+    let mut t = [f32::INFINITY; 512];
+    let mut d = 0;
+    while d <= 120 {
+        t[196 + d] = crate::tables::huffman_data::SCALEFACTOR[d].1 as f32;
+        d += 1;
+    }
+    t
+};
+
+/// Rate-distortion candidates of one band: scalefactor, perceptual distortion (noise over
+/// threshold, weighted by the band's width in Bark) and spectral bits; zero bits means the band
+/// quantises to nothing at that scalefactor.
+#[derive(Clone, Copy, Default)]
+pub(super) struct BandCandidates {
+    n: u8,
+    s: [i16; RD_CANDIDATES],
+    dist: [f32; RD_CANDIDATES],
+    bits: [u32; RD_CANDIDATES],
+}
+
+/// Measures distortion and bits of each coded band at the scalefactors within [`RD_SPAN`] of its
+/// noise-target choice (`f.anchor`, from the last [`quantise_channel`]) for [`refine_channel`].
+pub(super) fn measure_candidates(
+    steps: &StepTable,
+    bands: &BandLayout,
+    model: &BandModel,
+    f: &mut ChannelFrame,
+    cands: &mut [BandCandidates; 128],
+) {
+    let edges = layout_edges(bands, f.is_short());
+    let mut window = 0usize;
+    for g in 0..f.num_groups {
+        let glen = usize::from(f.group_len.get(g).copied().unwrap_or(0));
+        for b in 0..f.max_sfb {
+            let i = g * 16 + b;
+            let Some(c) = cands.get_mut(i) else { continue };
+            c.n = 0;
+            let a = f.anchor.get(i).copied().unwrap_or(-1);
+            if a < 0 {
+                continue;
+            }
+            let (lo, hi) = band(edges, b);
+            let min = f.min_sf.get(i).copied().unwrap_or(0);
+            let thr = f.analysis.threshold.get(i).copied().unwrap_or(1.0).max(1e-9);
+            let scale = model.bark_width.get(b).copied().unwrap_or(1.0) / thr;
+            let mut n = 0;
+            for s in (a - RD_FINER).max(min)..=(a + RD_COARSER).min(255) {
+                let (d, r) = band_eval(steps, f, i, window, glen, lo, hi, s);
+                if let (Some(cs), Some(cd), Some(cr)) = (c.s.get_mut(n), c.dist.get_mut(n), c.bits.get_mut(n)) {
+                    *cs = s as i16;
+                    *cd = d * scale;
+                    *cr = r;
+                    n += 1;
+                }
+            }
+            c.n = n as u8;
+        }
+        window += glen;
+    }
+}
+
+/// Chooses every coded band's scalefactor among its candidates to minimise perceptual distortion
+/// plus `lambda` times the bits (spectral bits and `sf_weight` times the scalefactor codewords),
+/// and returns the estimated payload: the chosen candidates' spectral bits in their smallest
+/// books and the scalefactor codewords (section data excluded). A band whose best candidate on
+/// its own quantises to nothing is left empty; the others are chosen by dynamic programming over
+/// the bands (each scalefactor is sent as a difference from the previous one), each band
+/// continuing from the [`RD_BEAM`] cheapest candidates of the band before.
+pub(super) fn choose_scalefactors(
+    f: &mut ChannelFrame,
+    cands: &[BandCandidates; 128],
+    lambda: f32,
+    sf_weight: f32,
+) -> u32 {
+    let sf_lambda = lambda * sf_weight;
+    // Per trellis step: the band, and each candidate's predecessor (a candidate index of the
+    // step before).
+    let mut step_band = [0u8; 128];
+    let mut back = [[0u8; RD_CANDIDATES]; 128];
+    let mut n_steps = 0usize;
+    // The beam: cost, scalefactor and candidate index of the previous step's cheapest candidates.
+    let mut beam = [(0.0f32, 0i32, 0u8); RD_BEAM];
+    let mut n_beam = 0usize;
+    let mut last = [f32::INFINITY; RD_CANDIDATES];
+    for g in 0..f.num_groups {
+        for b in 0..f.max_sfb {
+            let i = g * 16 + b;
+            let Some(c) = cands.get(i) else { continue };
+            let n = usize::from(c.n).min(RD_CANDIDATES);
+            if n == 0 {
+                // Not coded (masked, below the threshold in quiet, or noise).
+                if let Some(v) = f.sf.get_mut(i) {
+                    *v = -1;
+                }
+                continue;
+            }
+            let (Some(cs), Some(cd), Some(cr)) = (c.s.get(..n), c.dist.get(..n), c.bits.get(..n)) else {
+                continue;
+            };
+            // Node costs; the band is empty if its cheapest candidate quantises to nothing. The
+            // empty candidates are the coarsest ones, so the coded ones form a run at the start.
+            let mut node = [0.0f32; RD_CANDIDATES];
+            let mut best = (f32::INFINITY, 0usize);
+            for (k, ((nv, &d), &r)) in node.iter_mut().zip(cd).zip(cr).enumerate() {
+                *nv = d + lambda * r as f32;
+                if *nv < best.0 {
+                    best = (*nv, k);
+                }
+            }
+            if cr.get(best.1) == Some(&0) {
+                if let Some(v) = f.sf.get_mut(i) {
+                    *v = -1;
+                }
+                continue;
+            }
+            let coded = cr.iter().take_while(|&&r| r > 0).count();
+            let mut cost = [f32::INFINITY; RD_CANDIDATES];
+            let mut from = [0u8; RD_CANDIDATES];
+            for ((cv, fv), (&s, &nv)) in cost
+                .iter_mut()
+                .zip(from.iter_mut())
+                .zip(cs.iter().zip(&node))
+                .take(coded)
+            {
+                if n_beam == 0 {
+                    *cv = nv;
+                    continue;
+                }
+                let s = i32::from(s);
+                let mut bc = f32::INFINITY;
+                let mut bf = 0u8;
+                for &(pc, ps, pk) in beam.iter().take(n_beam) {
+                    let idx = (s - ps + 256) as usize & 511;
+                    let v = pc + sf_lambda * SF_DIFF_BITS.get(idx).copied().unwrap_or(f32::INFINITY);
+                    if v < bc {
+                        bc = v;
+                        bf = pk;
+                    }
+                }
+                *cv = bc + nv;
+                *fv = bf;
+            }
+            // The next beam: the cheapest candidates, by insertion.
+            n_beam = 0;
+            for (k, (&cv, &s)) in cost.iter().zip(cs).enumerate().take(coded) {
+                let mut pos = n_beam;
+                while pos > 0 && beam.get(pos - 1).is_some_and(|e| e.0 > cv) {
+                    pos -= 1;
+                }
+                if pos < RD_BEAM {
+                    let end = n_beam.min(RD_BEAM - 1);
+                    if let Some(tail) = beam.get_mut(pos..=end) {
+                        tail.rotate_right(1);
+                    }
+                    if let Some(e) = beam.get_mut(pos) {
+                        *e = (cv, i32::from(s), k as u8);
+                    }
+                    n_beam = (n_beam + 1).min(RD_BEAM);
+                }
+            }
+            last = cost;
+            if let (Some(sb), Some(bk)) = (step_band.get_mut(n_steps), back.get_mut(n_steps)) {
+                *sb = i as u8;
+                *bk = from;
+                n_steps += 1;
+            }
+        }
+    }
+    // Trace back from the cheapest final candidate.
+    let mut k = last
+        .iter()
+        .enumerate()
+        .min_by(|a, b| a.1.total_cmp(b.1))
+        .map_or(0, |(k, _)| k);
+    let mut bits = 0u32;
+    let mut next_sf: Option<i32> = None;
+    for t in (0..n_steps).rev() {
+        let (Some(&i), Some(bk)) = (step_band.get(t), back.get(t)) else {
+            continue;
+        };
+        let i = usize::from(i);
+        if let (Some(v), Some(c)) = (f.sf.get_mut(i), cands.get(i)) {
+            let s = i32::from(c.s.get(k).copied().unwrap_or(-1));
+            *v = s;
+            bits += c.bits.get(k).copied().unwrap_or(0);
+            if let Some(nx) = next_sf {
+                bits += quant::sf_bits(nx - s);
+            }
+            next_sf = Some(s);
+        }
+        k = usize::from(bk.get(k).copied().unwrap_or(0));
+    }
+    bits
+}
+
+/// The memo slot of scalefactor `s` in band `i`'s table, opening the table around `s` on the
+/// band's first use this frame; `None` outside the table's 32 entries.
+#[inline]
+fn memo_slot(f: &mut ChannelFrame, i: usize, s: i32) -> Option<usize> {
+    let base = f.rd_base.get_mut(i)?;
+    if *base == i32::MIN {
+        *base = s - 16;
+    }
+    let k = s - *base;
+    (0..32).contains(&k).then_some(k as usize)
+}
+
 /// Distortion of band `i` (windows `window..window + glen`, coefficients `lo..hi` of each) at
 /// scalefactor `s`, remembered for the rest of the frame.
 #[allow(clippy::too_many_arguments)]
@@ -178,10 +407,10 @@ fn band_distortion(
     hi: usize,
     s: i32,
 ) -> f32 {
-    if let Some(memo) = f.memo.get(i) {
-        let n = usize::from(f.memo_len.get(i).copied().unwrap_or(0)).min(memo.len());
-        if let Some(&(_, d)) = memo.iter().take(n).find(|m| i32::from(m.0) == s) {
-            return d;
+    let slot = memo_slot(f, i, s);
+    if let Some(k) = slot {
+        if f.rd_dv.get(i).is_some_and(|v| v & (1 << k) != 0) {
+            return f.rd_d.get(i).and_then(|d| d.get(k)).copied().unwrap_or(0.0);
         }
     }
     let mut d = 0.0;
@@ -191,14 +420,79 @@ fn band_distortion(
             d += quant::distortion(x, xa, steps, s);
         }
     }
-    if let (Some(memo), Some(n)) = (f.memo.get_mut(i), f.memo_len.get_mut(i)) {
-        let slot = usize::from(*n) % memo.len();
-        if let Some(m) = memo.get_mut(slot) {
-            *m = (s as i16, d);
+    if let (Some(k), Some(v), Some(m)) = (slot, f.rd_dv.get_mut(i), f.rd_d.get_mut(i)) {
+        *v |= 1 << k;
+        if let Some(e) = m.get_mut(k) {
+            *e = d;
         }
-        *n = n.wrapping_add(1);
     }
     d
+}
+
+/// Distortion and spectral bits of band `i` at scalefactor `s` (bits in the smallest book that
+/// carries the values, 0 when they quantise to zero), remembered for the rest of the frame.
+#[allow(clippy::too_many_arguments)]
+fn band_eval(
+    steps: &StepTable,
+    f: &mut ChannelFrame,
+    i: usize,
+    window: usize,
+    glen: usize,
+    lo: usize,
+    hi: usize,
+    s: i32,
+) -> (f32, u32) {
+    let slot = memo_slot(f, i, s);
+    if let Some(k) = slot {
+        let bit = 1u32 << k;
+        if f.rd_rv.get(i).is_some_and(|v| v & bit != 0) && f.rd_dv.get(i).is_some_and(|v| v & bit != 0) {
+            let d = f.rd_d.get(i).and_then(|d| d.get(k)).copied().unwrap_or(0.0);
+            let r = f.rd_r.get(i).and_then(|r| r.get(k)).copied().unwrap_or(0);
+            return (d, r);
+        }
+    }
+    let inv = steps.inv(s);
+    let max = quant::max_magnitude(f.xa_max.get(i).copied().unwrap_or(0.0), inv);
+    let cb = quant::min_book(max);
+    let (mut d, mut bits) = (0.0f32, 0u32);
+    if cb == 0 {
+        // Everything quantises to zero: the distortion is the band's energy.
+        for w in window..window + glen {
+            for &x in f.spec.get(w * 128 + lo..w * 128 + hi).unwrap_or(&[]) {
+                d += x * x;
+            }
+        }
+    } else {
+        // The band's slots of `q` hold the magnitudes meanwhile; its quantisation is redone
+        // when it is coded.
+        for w in window..window + glen {
+            let r = w * 128 + lo..w * 128 + hi;
+            if let (Some(x), Some(xa), Some(qa)) = (f.spec.get(r.clone()), f.xa.get(r.clone()), f.q.get_mut(r)) {
+                d += quant::distortion_q(x, xa, steps, s, qa);
+                bits += quant::magnitude_bits(x, qa, cb);
+            }
+        }
+        if let Some(v) = f.q_sf.get_mut(i) {
+            *v = i32::MIN;
+        }
+    }
+    if let Some(k) = slot {
+        let bit = 1u32 << k;
+        if let (Some(dv), Some(rv), Some(dm), Some(rm)) = (
+            f.rd_dv.get_mut(i),
+            f.rd_rv.get_mut(i),
+            f.rd_d.get_mut(i),
+            f.rd_r.get_mut(i),
+        ) {
+            *dv |= bit;
+            *rv |= bit;
+            if let (Some(de), Some(re)) = (dm.get_mut(k), rm.get_mut(k)) {
+                *de = d;
+                *re = bits;
+            }
+        }
+    }
+    (d, bits)
 }
 
 /// The largest scalefactor in `min..=255` whose distortion is at most `target`, searched from
@@ -316,35 +610,40 @@ fn quantise_all(steps: &StepTable, edges: &[u16], f: &mut ChannelFrame, became_z
 /// Raises scalefactors so consecutive coded bands differ by at most 60. Returns true if any
 /// changed.
 fn limit_differences(f: &mut ChannelFrame) -> bool {
-    let coded: alloc::vec::Vec<usize> = (0..f.num_groups)
-        .flat_map(|g| (0..f.max_sfb).map(move |b| g * 16 + b))
-        .filter(|&i| f.sf.get(i).copied().unwrap_or(-1) >= 0)
-        .collect();
+    let n = f.num_groups * 16;
+    let max_sfb = f.max_sfb;
+    let coded = |f: &ChannelFrame, i: usize| i % 16 < max_sfb && f.sf.get(i).copied().unwrap_or(-1) >= 0;
     let mut changed = false;
-    // Backward: a band may not be more than 60 below the next one.
-    for k in (1..coded.len()).rev() {
-        let (Some(&a), Some(&b)) = (coded.get(k - 1), coded.get(k)) else {
+    // Backward: a band may not be more than 60 below the next coded one.
+    let mut next: Option<i32> = None;
+    for i in (0..n).rev() {
+        if !coded(f, i) {
             continue;
-        };
-        let (sa, sb) = (f.sf.get(a).copied().unwrap_or(0), f.sf.get(b).copied().unwrap_or(0));
-        if sb - sa > 60 {
-            if let Some(v) = f.sf.get_mut(a) {
-                *v = (sb - 60).min(255);
-                changed = true;
+        }
+        if let Some(v) = f.sf.get_mut(i) {
+            if let Some(nx) = next {
+                if nx - *v > 60 {
+                    *v = (nx - 60).min(255);
+                    changed = true;
+                }
             }
+            next = Some(*v);
         }
     }
     // Forward: nor more than 60 below the previous one.
-    for k in 1..coded.len() {
-        let (Some(&a), Some(&b)) = (coded.get(k - 1), coded.get(k)) else {
+    let mut prev: Option<i32> = None;
+    for i in 0..n {
+        if !coded(f, i) {
             continue;
-        };
-        let (sa, sb) = (f.sf.get(a).copied().unwrap_or(0), f.sf.get(b).copied().unwrap_or(0));
-        if sa - sb > 60 {
-            if let Some(v) = f.sf.get_mut(b) {
-                *v = (sa - 60).min(255);
-                changed = true;
+        }
+        if let Some(v) = f.sf.get_mut(i) {
+            if let Some(p) = prev {
+                if p - *v > 60 {
+                    *v = (p - 60).min(255);
+                    changed = true;
+                }
             }
+            prev = Some(*v);
         }
     }
     changed
@@ -374,26 +673,33 @@ fn band(edges: &[u16], b: usize) -> (usize, usize) {
     }
 }
 
-/// Codebook candidates for a band with smallest book `min`: that pair and the next one up (and
-/// the escape book next to books 9 and 10), so the section search can merge a band into a
-/// neighbour's section of a larger book. An all-zero band can also join a section of book 1, 3,
-/// 5, 7 or 9, coding its zeros (and a scalefactor equal to the previous one) instead of opening
-/// two sections around it.
-fn candidate_books(min: u8) -> &'static [u8] {
-    match min {
-        0 => &[0, 1, 3, 5, 7, 9],
-        1 => &[1, 2, 3, 4],
-        3 => &[3, 4, 5, 6],
-        5 => &[5, 6, 7, 8],
-        7 => &[7, 8, 9, 10],
-        9 => &[9, 10, 11],
-        _ => &[11],
-    }
-}
-
 /// Chooses each band's codebook and the sectioning by dynamic programming over the bands of each
 /// group (a new section costs 4 bits plus its length field), and records the payload bits.
 fn choose_books(edges: &[u16], f: &mut ChannelFrame) {
+    let Some(mut scratch) = f.sections.take() else { return };
+    choose_books_with(edges, f, &mut scratch);
+    f.sections = Some(scratch);
+}
+
+/// Scratch of [`choose_books`]: bits of each band in each book, and the best cost of the bands up
+/// to each one with its section in each book, with the book before.
+pub(super) struct SectionScratch {
+    cost: [[u32; 16]; 64],
+    best: [[u32; 16]; 64],
+    from: [[u8; 16]; 64],
+}
+
+impl SectionScratch {
+    pub(super) fn new() -> Self {
+        Self {
+            cost: [[0; 16]; 64],
+            best: [[0; 16]; 64],
+            from: [[0; 16]; 64],
+        }
+    }
+}
+
+fn choose_books_with(edges: &[u16], f: &mut ChannelFrame, scratch: &mut SectionScratch) {
     let short = f.is_short();
     let (len_bits, esc) = if short { (3u32, 7usize) } else { (5u32, 31usize) };
     let mut total = 0u32;
@@ -404,7 +710,10 @@ fn choose_books(edges: &[u16], f: &mut ChannelFrame) {
         let glen = usize::from(f.group_len.get(g).copied().unwrap_or(0));
         let nb = f.max_sfb;
         // cost[b][cb]
-        let mut cost = [[INF; 16]; 64];
+        let SectionScratch { cost, best, from } = &mut *scratch;
+        for row in cost.iter_mut().take(nb) {
+            *row = [INF; 16];
+        }
         for b in 0..nb.min(64) {
             let i = g * 16 + b;
             let (lo, hi) = band(edges, b);
@@ -425,23 +734,24 @@ fn choose_books(edges: &[u16], f: &mut ChannelFrame) {
                 }
                 continue;
             }
-            for &cb in candidate_books(min) {
-                let bits = if min == 0 {
-                    // Zeros, plus one bit for a scalefactor difference of zero.
-                    if cb == 0 {
+            if min == 0 {
+                // Zeros, plus one bit for a scalefactor difference of zero.
+                for (cb, c) in row.iter_mut().enumerate().take(12) {
+                    *c = if cb == 0 {
                         0
                     } else {
-                        quant::zero_bits(cb, (hi - lo) * glen) + 1
+                        quant::zero_bits(cb as u8, (hi - lo) * glen) + 1
+                    };
+                }
+            } else {
+                let mut bits = [0u32; 12];
+                for w in window..window + glen {
+                    quant::add_all_book_bits(f.q.get(w * 128 + lo..w * 128 + hi).unwrap_or(&[]), max, &mut bits);
+                }
+                for (cb, (c, &v)) in row.iter_mut().zip(bits.iter()).enumerate() {
+                    if cb >= usize::from(min) {
+                        *c = v;
                     }
-                } else {
-                    let mut bits = 0;
-                    for w in window..window + glen {
-                        bits += quant::band_bits(cb, f.q.get(w * 128 + lo..w * 128 + hi).unwrap_or(&[]));
-                    }
-                    bits
-                };
-                if let Some(c) = row.get_mut(usize::from(cb)) {
-                    *c = bits;
                 }
             }
             if coded {
@@ -453,8 +763,10 @@ fn choose_books(edges: &[u16], f: &mut ChannelFrame) {
         }
         // DP: best[b][cb] = cost of bands 0..=b with band b in a section of book cb.
         let header = 4 + len_bits;
-        let mut best = [[INF; 16]; 64];
-        let mut from = [[0u8; 16]; 64];
+        for (bv, fv) in best.iter_mut().zip(from.iter_mut()).take(nb) {
+            *bv = [INF; 16];
+            *fv = [0; 16];
+        }
         for b in 0..nb.min(64) {
             let prev_min = if b == 0 {
                 (0u32, 0u8)

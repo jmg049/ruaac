@@ -132,21 +132,34 @@ impl BitWriter {
         Self::default()
     }
 
+    /// An empty writer with room for `bytes` bytes.
+    #[cfg(any(feature = "std", feature = "libm"))]
+    pub(crate) fn with_capacity(bytes: usize) -> Self {
+        Self {
+            buf: alloc::vec::Vec::with_capacity(bytes),
+            ..Self::default()
+        }
+    }
+
     /// Writes the low `n` bits of `value`, `0 <= n <= 32`.
+    #[inline]
     pub(crate) fn write(&mut self, value: u32, n: u32) {
         if n == 0 {
             return;
         }
         let mask = if n == 32 { u32::MAX } else { (1u32 << n) - 1 };
+        // `fill < 32` on entry, so `fill + n <= 63` bits fit the accumulator.
         self.acc = (self.acc << n) | u64::from(value & mask);
         self.fill += n;
-        while self.fill >= 8 {
-            self.fill -= 8;
-            self.buf.push((self.acc >> self.fill) as u8);
+        if self.fill >= 32 {
+            self.fill -= 32;
+            self.buf
+                .extend_from_slice(&((self.acc >> self.fill) as u32).to_be_bytes());
         }
     }
 
     /// Writes one bit.
+    #[inline]
     pub(crate) fn bit(&mut self, b: bool) {
         self.write(u32::from(b), 1);
     }
@@ -158,9 +171,14 @@ impl BitWriter {
 
     /// Pads with zero bits to a byte boundary and returns the bytes.
     pub(crate) fn finish(mut self) -> alloc::vec::Vec<u8> {
-        if self.fill > 0 {
-            let pad = 8 - self.fill;
-            self.write(0, pad);
+        if self.fill % 8 != 0 {
+            let pad = 8 - self.fill % 8;
+            self.acc <<= pad;
+            self.fill += pad;
+        }
+        while self.fill >= 8 {
+            self.fill -= 8;
+            self.buf.push((self.acc >> self.fill) as u8);
         }
         self.buf
     }

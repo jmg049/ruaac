@@ -6,9 +6,13 @@
 //! band's allowed noise is its threshold times a global factor (and times its lines per Bark, the
 //! bit-optimal weighting), capped at half the band's energy so no audible band is left empty;
 //! noise-like high bands that would be coded that coarsely are sent as noise (PNS); each band's
-//! scalefactor is the coarsest whose measured quantisation error meets its allowance; the global
-//! factor is searched so the frame fits its bit budget; codebooks and sections are chosen by
-//! dynamic programming; the bit reservoir carries unused bits to later frames.
+//! noise-target scalefactor is the coarsest whose measured quantisation error meets its allowance.
+//! Around that target each band then has a few candidate scalefactors, measured for distortion and
+//! bits; a trellis over the bands chooses among them to minimise the perceptual distortion (noise
+//! over threshold, weighted by Bark width) plus a bit price, counting the scalefactor codewords,
+//! which are sent as differences. The global factor and the bit price move together and are
+//! searched so the frame fits its bit budget; codebooks and sections are chosen by dynamic
+//! programming over every codebook; the bit reservoir carries unused bits to later frames.
 
 mod channel;
 mod psy;
@@ -16,11 +20,11 @@ mod quant;
 mod tns;
 
 use alloc::boxed::Box;
-use alloc::vec;
 use alloc::vec::Vec;
 
 use self::channel::{
-    channel_payload_bits, ics_info_bits, ms_mask_bits, quantise_channel, write_ics, write_ics_info, write_ms_mask,
+    BandCandidates, choose_scalefactors, finish_channel, ics_info_bits, measure_candidates, ms_mask_bits,
+    quantise_channel, write_ics, write_ics_info, write_ms_mask,
 };
 use self::psy::{BandAnalysis, BandModel, TransientDetector};
 use self::quant::StepTable;
@@ -38,6 +42,16 @@ pub const ENCODER_DELAY: usize = 1024;
 
 /// Input samples are clamped to `[-INPUT_LIMIT, INPUT_LIMIT]` (+18 dB over full scale).
 const INPUT_LIMIT: f32 = 8.0;
+
+/// Bit price of the rate-distortion refinement at offset 0, in units of the perceptual
+/// distortion (noise over masking threshold times Bark width) per bit; it scales with the
+/// offset's noise allowance.
+const RD_LAMBDA: f32 = 0.05;
+/// The candidates are measured again, centred on a new noise-target pass, once the offset is
+/// more than this many steps from the one they were centred on.
+const RD_RECENTRE: i32 = 2;
+/// Weight of the scalefactor codewords against spectral bits in the refinement.
+const RD_SF_WEIGHT: f32 = 2.0;
 
 /// Most bits one channel may spend in an access unit (the decoder input buffer of ISO/IEC 14496-3).
 const MAX_BITS_PER_CHANNEL: u32 = 6144;
@@ -130,10 +144,20 @@ struct ChannelFrame {
     payload_bits: u32,
     /// TNS filter of this frame (long windows only).
     tns: Option<tns::TnsFilter>,
-    /// Distortions already measured this frame: `(scalefactor, distortion)` per band, a ring of
-    /// `memo_len` entries.
-    memo: [[(i16, f32); 6]; 128],
-    memo_len: [u8; 128],
+    /// Distortion and bit cost of each band at the scalefactors measured this frame: entry `k`
+    /// holds scalefactor `rd_base + k` (`k < 32`) and is valid where bit `k` of `rd_dv` (distortion)
+    /// or `rd_rv` (bits) is set.
+    rd_base: [i32; 128],
+    rd_dv: [u32; 128],
+    rd_rv: [u32; 128],
+    rd_d: [[f32; 32]; 128],
+    rd_r: [[u32; 32]; 128],
+    /// Largest `|x|^(3/4)` of each band.
+    xa_max: [f32; 128],
+    /// Each band's scalefactor from the noise-target pass at the last offset (-1: not coded).
+    anchor: [i32; 128],
+    /// Scratch of the codebook and section search (taken while it runs).
+    sections: Option<Box<channel::SectionScratch>>,
     /// The scalefactor each band's `q` was quantised with this frame (`i32::MIN`: none yet) and
     /// its largest magnitude; the scalefactor its codebook costs `cost_row` were counted for.
     /// The rate search revisits most bands at an unchanged scalefactor.
@@ -170,8 +194,14 @@ impl ChannelFrame {
             noise_nrg: [0; 128],
             payload_bits: 0,
             tns: None,
-            memo: [[(0, 0.0); 6]; 128],
-            memo_len: [0; 128],
+            rd_base: [i32::MIN; 128],
+            rd_dv: [0; 128],
+            rd_rv: [0; 128],
+            rd_d: [[0.0; 32]; 128],
+            rd_r: [[0; 32]; 128],
+            xa_max: [0.0; 128],
+            anchor: [-1; 128],
+            sections: Some(Box::new(channel::SectionScratch::new())),
             q_sf: [i32::MIN; 128],
             q_max: [0; 128],
             last_search: [(i32::MIN, 0); 128],
@@ -196,6 +226,87 @@ struct ChannelState {
     next_short: Option<usize>,
     prev_seq: WindowSequence,
     frame: Box<ChannelFrame>,
+    /// Rate-distortion candidates of each band for the refinement.
+    cands: Box<[BandCandidates; 128]>,
+    /// The last result that fitted, while a finer one is tried.
+    saved: Box<SavedQuantisation>,
+    /// Payload estimate of the last scalefactor choice, and the error of the estimate (exact
+    /// minus estimate) at the last exact count.
+    estimate: u32,
+    estimate_error: i32,
+}
+
+/// A channel's quantisation result, kept while the refinement tries a finer one.
+struct SavedQuantisation {
+    sf: [i32; 128],
+    q: [i32; 1024],
+    book: [u8; 128],
+    noise: [bool; 128],
+    noise_nrg: [i32; 128],
+    q_sf: [i32; 128],
+    q_max: [i32; 128],
+    payload_bits: u32,
+    choice_sf: [i32; 128],
+    choice_noise: [bool; 128],
+    choice_noise_nrg: [i32; 128],
+    choice_estimate: u32,
+}
+
+impl SavedQuantisation {
+    fn new() -> Self {
+        Self {
+            sf: [0; 128],
+            q: [0; 1024],
+            book: [0; 128],
+            noise: [false; 128],
+            noise_nrg: [0; 128],
+            q_sf: [i32::MIN; 128],
+            q_max: [0; 128],
+            payload_bits: 0,
+            choice_sf: [0; 128],
+            choice_noise: [false; 128],
+            choice_noise_nrg: [0; 128],
+            choice_estimate: 0,
+        }
+    }
+
+    fn save(&mut self, f: &ChannelFrame) {
+        self.sf = f.sf;
+        self.q = f.q;
+        self.book = f.book;
+        self.noise = f.noise;
+        self.noise_nrg = f.noise_nrg;
+        self.q_sf = f.q_sf;
+        self.q_max = f.q_max;
+        self.payload_bits = f.payload_bits;
+    }
+
+    /// Keeps a scalefactor choice not yet coded (with its payload estimate).
+    fn save_choice(&mut self, f: &ChannelFrame, estimate: u32) {
+        self.choice_sf = f.sf;
+        self.choice_noise = f.noise;
+        self.choice_noise_nrg = f.noise_nrg;
+        self.choice_estimate = estimate;
+    }
+
+    /// Restores the kept choice and returns its payload estimate.
+    fn restore_choice(&self, f: &mut ChannelFrame) -> u32 {
+        f.sf = self.choice_sf;
+        f.noise = self.choice_noise;
+        f.noise_nrg = self.choice_noise_nrg;
+        self.choice_estimate
+    }
+
+    fn restore(&self, f: &mut ChannelFrame) {
+        f.sf = self.sf;
+        f.q = self.q;
+        f.book = self.book;
+        f.noise = self.noise;
+        f.noise_nrg = self.noise_nrg;
+        f.q_sf = self.q_sf;
+        f.q_max = self.q_max;
+        f.payload_bits = self.payload_bits;
+    }
 }
 
 /// An AAC-LC encoder.
@@ -232,12 +343,21 @@ pub struct AacEncoder {
     ath_scale: f32,
     /// Offset and size of the last quantisation of this frame (every channel holds its result).
     last_eval: Option<(i32, u32)>,
+    /// Offset of the last scalefactor choice not yet coded (every channel holds it).
+    last_estimate: Option<i32>,
+    /// Slope of log2 of the estimated frame size against the offset (decrease per step).
+    slope: f32,
+    /// Offset of the noise-target pass the channels' rate-distortion candidates are centred on.
+    prepared: Option<i32>,
+    /// Uncorrected estimate of the last [`estimate_bits`](Self::estimate_bits), and of the
+    /// finest offset the search tried and rejected.
+    raw_estimate: u32,
+    finer_estimate: Option<(i32, u32)>,
     frames_in: u64,
     samples_in: u64,
     units_out: u64,
     input_done: bool,
     flushed: bool,
-    scratch: Vec<i32>,
 }
 
 impl AacEncoder {
@@ -332,6 +452,10 @@ impl AacEncoder {
                     next_short: None,
                     prev_seq: WindowSequence::OnlyLong,
                     frame: Box::new(ChannelFrame::new()),
+                    cands: Box::new([BandCandidates::default(); 128]),
+                    saved: Box::new(SavedQuantisation::new()),
+                    estimate: 0,
+                    estimate_error: 0,
                 })
                 .collect(),
             elements,
@@ -350,12 +474,16 @@ impl AacEncoder {
             peak: 0.0,
             ath_scale: 1.0,
             last_eval: None,
+            last_estimate: None,
+            slope: 0.1,
+            prepared: None,
+            raw_estimate: 0,
+            finer_estimate: None,
             frames_in: 0,
             samples_in: 0,
             units_out: 0,
             input_done: false,
             flushed: false,
-            scratch: vec![0; 1024],
         })
     }
 
@@ -488,7 +616,7 @@ impl AacEncoder {
         let budget = self.frame_budget();
         let offset = self.rate_loop(budget);
         self.last_offset = offset;
-        let mut w = BitWriter::new();
+        let mut w = BitWriter::with_capacity(budget as usize / 8 + 64);
         self.write_raw_data_block(&mut w, budget);
         let bytes = w.finish();
         let used = bytes.len() as i64 * 8;
@@ -512,7 +640,7 @@ impl AacEncoder {
         self.peak = peak;
         self.ath_scale = (peak * peak).clamp(psy::ATH_MAX_LOWERING, 1.0);
         // Block switching is decided per element so that a channel pair shares its windows.
-        let elements = self.elements.clone();
+        let elements = core::mem::take(&mut self.elements);
         for &(kind, first) in &elements {
             let count = if kind == ElementKind::Cpe { 2 } else { 1 };
             let mut attack: Option<usize> = None;
@@ -594,6 +722,7 @@ impl AacEncoder {
                 self.mid_side(first);
             }
         }
+        self.elements = elements;
         for c in 0..self.channels.len() {
             self.predict_scalefactors(c);
         }
@@ -715,8 +844,10 @@ impl AacEncoder {
                     }
                 }
                 let tm = tl.min(tr) * 0.5;
-                let pe = |e: f32, t: f32| if e > t { crate::fmath::log2f(e / t) } else { 0.0 };
-                let use_ms = pe(em, tm) + pe(es, tm) < pe(el, tl) + pe(er, tr);
+                // Estimated perceptual entropy, sum of log2(max(e / t, 1)), compared through the
+                // products of the ratios.
+                let ratio = |e: f32, t: f32| (f64::from(e) / f64::from(t)).max(1.0);
+                let use_ms = ratio(em, tm) * ratio(es, tm) < ratio(el, tl) * ratio(er, tr);
                 if let Some(m) = l.ms_used_mut(i) {
                     *m = use_ms;
                 }
@@ -754,12 +885,16 @@ impl AacEncoder {
     fn predict_scalefactors(&mut self, c: usize) {
         let Some(state) = self.channels.get_mut(c) else { return };
         let f = &mut state.frame;
-        f.memo_len = [0; 128];
+        f.rd_base = [i32::MIN; 128];
+        f.rd_dv = [0; 128];
+        f.rd_rv = [0; 128];
         f.q_sf = [i32::MIN; 128];
         f.last_search = [(i32::MIN, 0); 128];
         f.cost_sf = [i32::MIN; 128];
-        for (x, a) in f.spec.iter().zip(f.xa.iter_mut()) {
+        let mut root = [0.0f32; 1024];
+        for ((x, a), rt) in f.spec.iter().zip(f.xa.iter_mut()).zip(root.iter_mut()) {
             let r = crate::fmath::sqrtf(x.abs());
+            *rt = r;
             *a = r * crate::fmath::sqrtf(r);
         }
         let short = f.is_short();
@@ -777,14 +912,13 @@ impl AacEncoder {
                 let mut xa_max = 0.0f32;
                 for w in window..window + glen {
                     let r = w * 128 + lo..w * 128 + hi;
-                    for (&x, &a) in f
-                        .spec
+                    for (&rt, &a) in root
                         .get(r.clone())
                         .unwrap_or(&[])
                         .iter()
                         .zip(f.xa.get(r).unwrap_or(&[]))
                     {
-                        s_half += crate::fmath::sqrtf(x.abs());
+                        s_half += rt;
                         xa_max = xa_max.max(a);
                     }
                 }
@@ -802,10 +936,16 @@ impl AacEncoder {
                 } else {
                     0
                 };
-                if let (Some(b), Some(m), Some(k)) = (f.base_sf.get_mut(i), f.min_sf.get_mut(i), f.masked.get_mut(i)) {
+                if let (Some(b), Some(m), Some(k), Some(xm)) = (
+                    f.base_sf.get_mut(i),
+                    f.min_sf.get_mut(i),
+                    f.masked.get_mut(i),
+                    f.xa_max.get_mut(i),
+                ) {
                     *b = base;
                     *m = min_sf;
                     *k = masked;
+                    *xm = xa_max;
                 }
             }
             window += glen;
@@ -834,68 +974,179 @@ impl AacEncoder {
     /// Finds the global scalefactor offset whose frame fits the budget (bit-rate mode) or
     /// matches the quality (quality mode), and leaves every channel quantised with it.
     fn rate_loop(&mut self, budget: u32) -> i32 {
+        self.prepared = None;
         if let RateControl::Quality(q) = self.rate {
             let mut offset = 14 - 3 * i32::from(q);
+            self.estimate_bits(offset);
             // Respect the decoder buffer even in quality mode.
-            while self.frame_bits(offset) > budget && offset < 160 {
+            while self.finish_frame() > budget && offset < 160 {
                 offset += 4;
+                self.estimate_bits(offset);
             }
-            self.fit(offset, budget);
+            if self.sum_frame_bits() > budget {
+                self.fit(offset, budget);
+            }
             return offset;
         }
-        // Smallest offset (finest quantisation) that fits: bracket it by steps growing from the
-        // previous frame's offset, then bisect.
+        let hi = self.search_estimate(budget);
+        // The estimate leaves out the section data and the book choice; the exact count decides.
+        let mut at = hi;
+        if self.last_estimate != Some(hi) {
+            self.estimate_bits(hi);
+        }
+        let mut bits = self.finish_frame();
+        while bits > budget && at < hi + 3 {
+            at += 1;
+            self.estimate_bits(at);
+            bits = self.finish_frame();
+        }
+        if bits > budget {
+            // The noise-target quantisation alone, cutting bands if it must.
+            self.last_eval = None;
+            self.fit(at, budget);
+            return at;
+        }
+        // One step finer if the estimate that ruled it out, corrected by this frame's error of
+        // the estimate, says it fits.
+        let raw_here = self.overhead_bits() + self.channels.iter().map(|c| c.estimate).sum::<u32>();
+        if let Some((finer, raw)) = self.finer_estimate {
+            if at == hi
+                && finer == at - 1
+                && i64::from(raw) + i64::from(bits) - i64::from(raw_here) <= i64::from(budget)
+            {
+                for state in &mut self.channels {
+                    state.saved.save(&state.frame);
+                }
+                self.estimate_bits(finer);
+                if self.finish_frame() <= budget {
+                    return finer;
+                }
+                for state in &mut self.channels {
+                    state.saved.restore(&mut state.frame);
+                }
+            }
+        }
+        at
+    }
+
+    /// Smallest offset whose estimated frame size ([`estimate_bits`](Self::estimate_bits)) fits
+    /// `budget`, leaving every channel with its scalefactor choice. From the previous frame's
+    /// offset, a jump predicted by the slope of the estimate against the offset (log2 of the
+    /// bits per offset step, learnt from the estimates), then single steps.
+    fn search_estimate(&mut self, budget: u32) -> i32 {
         let (min_off, max_off) = (-60i32, 160i32);
-        let start = self.last_offset.clamp(min_off, max_off);
-        let (mut lo, mut hi);
-        if self.frame_bits(start) <= budget {
-            // Fits: walk down until it does not.
-            hi = start;
-            let mut step = 2;
-            loop {
-                let next = (hi - step).max(min_off);
-                if next == hi {
-                    lo = hi;
+        let mut o = self.last_offset.clamp(min_off, max_off);
+        self.finer_estimate = None;
+        let mut e = self.estimate_bits(o);
+        let target = budget.max(1) as f32;
+        if e > 0 {
+            let jump =
+                crate::fmath::ceilf(crate::fmath::log2f(e as f32 / target) / self.slope).clamp(-16.0, 16.0) as i32;
+            let o2 = (o + jump).clamp(min_off, max_off);
+            if o2 != o {
+                let e2 = self.estimate_bits(o2);
+                self.learn_slope(o, e, o2, e2);
+                (o, e) = (o2, e2);
+            }
+        }
+        if e <= budget {
+            // Fits: step down while the next finer offset fits too, measuring it only where the
+            // slope predicts it may.
+            while o > min_off {
+                let predicted = e as f32 * crate::fmath::exp2f(self.slope);
+                if predicted > target {
+                    let raw = self.raw_estimate as f32 * crate::fmath::exp2f(self.slope);
+                    self.finer_estimate = Some((o - 1, raw as u32));
                     break;
                 }
-                if self.frame_bits(next) <= budget {
-                    hi = next;
-                    step *= 2;
-                } else {
-                    lo = next + 1;
+                for state in &mut self.channels {
+                    state.saved.save_choice(&state.frame, state.estimate);
+                }
+                let e1 = self.estimate_bits(o - 1);
+                self.learn_slope(o, e, o - 1, e1);
+                if e1 > budget {
+                    self.finer_estimate = Some((o - 1, self.raw_estimate));
+                    for state in &mut self.channels {
+                        state.estimate = state.saved.restore_choice(&mut state.frame);
+                    }
+                    self.last_estimate = Some(o);
                     break;
                 }
+                (o, e) = (o - 1, e1);
             }
         } else {
-            lo = start + 1;
-            let mut step = 2;
-            loop {
-                let next = (lo - 1 + step).min(max_off);
-                if self.frame_bits(next) <= budget || next == max_off {
-                    hi = next;
-                    break;
-                }
-                lo = next + 1;
-                step *= 2;
+            while e > budget && o < max_off {
+                self.finer_estimate = Some((o, self.raw_estimate));
+                let e1 = self.estimate_bits(o + 1);
+                self.learn_slope(o, e, o + 1, e1);
+                (o, e) = (o + 1, e1);
             }
         }
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if self.frame_bits(mid) <= budget {
-                hi = mid;
-            } else {
-                lo = mid + 1;
+        o
+    }
+
+    /// Updates the slope of log2(estimated bits) against the offset from two estimates.
+    fn learn_slope(&mut self, o1: i32, e1: u32, o2: i32, e2: u32) {
+        if o1 != o2 && e1 > 0 && e2 > 0 {
+            let s = crate::fmath::log2f(e1 as f32 / e2 as f32) / (o2 - o1) as f32;
+            if s > 0.0 {
+                self.slope = (0.75 * self.slope + 0.25 * s).clamp(0.01, 1.0);
             }
         }
-        // Leave every channel quantised at the chosen offset (the search's last evaluation may
-        // have been another one).
-        self.fit(hi, budget);
-        hi
+    }
+
+    /// Chooses every channel's scalefactors at `offset`: the noise-target pass gives each band
+    /// its centre, then each band may move up to [`channel::RD_SPAN`] scalefactors, chosen jointly
+    /// with the scalefactor codeword costs to minimise perceptual distortion plus a bit price
+    /// tied to the offset. Returns the estimated size of the access unit (corrected by each
+    /// channel's error of the estimate at the last exact count).
+    fn estimate_bits(&mut self, offset: i32) -> u32 {
+        if self.prepared.is_none_or(|p| (p - offset).abs() > RD_RECENTRE) {
+            self.quantise_frame(offset, false);
+            for state in &mut self.channels {
+                let model = if state.frame.is_short() {
+                    &self.short_model
+                } else {
+                    &self.long_model
+                };
+                measure_candidates(&self.steps, self.bands, model, &mut state.frame, &mut state.cands);
+            }
+            self.prepared = Some(offset);
+        }
+        let lambda = RD_LAMBDA * crate::fmath::exp2f(0.375 * offset as f32);
+        let overhead = self.overhead_bits();
+        let mut bits = overhead;
+        let mut raw = overhead;
+        for state in &mut self.channels {
+            let est = choose_scalefactors(&mut state.frame, &state.cands, lambda, RD_SF_WEIGHT);
+            state.estimate = est;
+            raw += est;
+            bits += (est as i32 + state.estimate_error).max(0) as u32;
+        }
+        self.raw_estimate = raw;
+        self.last_estimate = Some(offset);
+        self.last_eval = None;
+        bits
+    }
+
+    /// Quantises and codes every channel with the scalefactors chosen by the last
+    /// [`estimate_bits`](Self::estimate_bits) and returns the exact size of the access unit.
+    fn finish_frame(&mut self) -> u32 {
+        for state in &mut self.channels {
+            finish_channel(
+                &self.steps,
+                psy::layout_edges(self.bands, state.frame.is_short()),
+                &mut state.frame,
+            );
+            state.estimate_error = state.frame.payload_bits as i32 - state.estimate as i32;
+        }
+        self.last_estimate = None;
+        self.sum_frame_bits()
     }
 
     /// Quantises at `offset` and, if the frame still exceeds `budget`, drops upper bands until it
     /// fits (as a last resort down to an empty frame).
-    fn fit(&mut self, offset: i32, budget: u32) {
+    fn fit(&mut self, offset: i32, budget: u32) -> bool {
         // The search usually ends on this offset, leaving every channel quantised with it.
         let mut bits = match self.last_eval {
             Some((o, b)) if o == offset => b,
@@ -914,6 +1165,7 @@ impl AacEncoder {
             }
             bits = self.frame_bits(offset);
         }
+        cut > 0
     }
 
     /// Quantises every channel with `offset` and returns the exact size of the access unit in
@@ -925,53 +1177,67 @@ impl AacEncoder {
     }
 
     fn count_frame_bits(&mut self, offset: i32) -> u32 {
+        self.quantise_frame(offset, true);
+        self.sum_frame_bits()
+    }
+
+    /// Runs [`quantise_channel`] on every channel at `offset`.
+    fn quantise_frame(&mut self, offset: i32, finish: bool) {
+        for state in &mut self.channels {
+            let model = if state.frame.is_short() {
+                &self.short_model
+            } else {
+                &self.long_model
+            };
+            quantise_channel(
+                &self.steps,
+                self.bands,
+                model,
+                self.config.sample_rate,
+                self.ath_scale,
+                &mut state.frame,
+                offset,
+                finish,
+            );
+        }
+    }
+
+    /// Size of the access unit in bits, before byte alignment and fill, from every channel's
+    /// last quantisation.
+    fn sum_frame_bits(&self) -> u32 {
+        self.overhead_bits() + self.channels.iter().map(|s| s.frame.payload_bits).sum::<u32>()
+    }
+
+    /// Bits of the access unit outside the channels' section, scalefactor and spectral data.
+    fn overhead_bits(&self) -> u32 {
         let mut bits = 3; // END
-        let elements = self.elements.clone();
-        for &(kind, first) in &elements {
+        for &(kind, first) in &self.elements {
             bits += 3 + 4;
             let count = if kind == ElementKind::Cpe { 2 } else { 1 };
             if kind == ElementKind::Cpe {
                 bits += 1;
-                let f = &self.channels.get(first).map(|s| &s.frame);
-                if let Some(f) = f {
-                    bits += ics_info_bits(f) + 2 + ms_mask_bits(f);
+                if let Some(s) = self.channels.get(first) {
+                    bits += ics_info_bits(&s.frame) + 2 + ms_mask_bits(&s.frame);
                 }
             }
             for c in first..first + count {
-                let Some(state) = self.channels.get_mut(c) else {
+                let Some(state) = self.channels.get(c) else {
                     continue;
                 };
-                let model = if state.frame.is_short() {
-                    &self.short_model
-                } else {
-                    &self.long_model
-                };
-                quantise_channel(
-                    &self.steps,
-                    self.bands,
-                    model,
-                    self.config.sample_rate,
-                    self.ath_scale,
-                    &mut state.frame,
-                    offset,
-                    &mut self.scratch,
-                );
                 let f = &state.frame;
                 bits += 8 + 3; // global gain, pulse, tns, gain control flags
                 bits += f.tns.map_or(0, |t| t.bits());
                 if kind != ElementKind::Cpe {
                     bits += ics_info_bits(f);
                 }
-                bits += channel_payload_bits(f, self.bands);
             }
         }
         bits
     }
 
-    fn write_raw_data_block(&mut self, w: &mut BitWriter, budget: u32) {
-        let elements = self.elements.clone();
+    fn write_raw_data_block(&self, w: &mut BitWriter, budget: u32) {
         let mut tags = [0u32; 3];
-        for &(kind, first) in &elements {
+        for &(kind, first) in &self.elements {
             let (id, k) = match kind {
                 ElementKind::Sce => (0, 0),
                 ElementKind::Cpe => (1, 1),
