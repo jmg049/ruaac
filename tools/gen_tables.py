@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Writes src/tables/generated.rs: the floating-point tables of the codec.
+"""Writes src/tables/generated.rs and src/tables/sbr_generated.rs: the floating-point tables of the codec.
 
 Run from the repository root: `python3 tools/gen_tables.py`. Uses only the
 standard library; every value is computed in double precision and rounded
@@ -10,7 +10,9 @@ Tables:
   long (N = 2048, alpha 4) and short (N = 256, alpha 6);
 - |q|^(4/3) for q in 0..=8191 (the inverse quantiser);
 - the DCT-IV pre- and post-rotation factors for N = 2048 and N = 256;
-- the twiddle factors of every stage of the radix-2 FFT, up to 512 points.
+- the twiddle factors of every stage of the radix-2 FFT, up to 512 points;
+- for SBR and parametric stereo: the rotations of the QMF banks, the mixing matrices, the hybrid
+  filters and the decorrelator's phases.
 """
 
 import math
@@ -76,7 +78,108 @@ def emit(name, values, per_line=6):
     return "\n".join(lines)
 
 
+def emit_complex(parts, name, doc, values):
+    parts.append("/// %s" % doc)
+    parts.append(emit(name + "_RE", [v.real for v in values]))
+    parts.append("/// Imaginary parts of the same.")
+    parts.append(emit(name + "_IM", [v.imag for v in values]))
+
+
+def mixing(iid_db, icc):
+    """The four mixing factors of 8.6.4.6.2 for one intensity difference and coherence: both types."""
+    c = 10.0 ** (iid_db / 20.0)
+    c1 = math.sqrt(2.0 / (1.0 + c * c))
+    c2 = c * c1
+    alpha = 0.5 * math.acos(icc)
+    beta = alpha * (c1 - c2) / math.sqrt(2.0)
+    a = [
+        c2 * math.cos(beta + alpha),
+        c1 * math.cos(beta - alpha),
+        c2 * math.sin(beta + alpha),
+        c1 * math.sin(beta - alpha),
+    ]
+    rho = max(icc, 0.05)
+    alpha = 0.5 * math.atan2(2.0 * c * rho, c * c - 1.0)
+    mu = c + 1.0 / c
+    mu = math.sqrt(1.0 + (4.0 * rho * rho - 4.0) / (mu * mu))
+    gamma = math.atan(math.sqrt((1.0 - mu) / (1.0 + mu)))
+    if alpha < 0.0:
+        alpha += math.pi / 2.0
+    r2 = math.sqrt(2.0)
+    b = [
+        r2 * math.cos(alpha) * math.cos(gamma),
+        r2 * math.sin(alpha) * math.cos(gamma),
+        -r2 * math.sin(alpha) * math.sin(gamma),
+        r2 * math.cos(alpha) * math.sin(gamma),
+    ]
+    return a, b
+
+
+def sbr_tables():
+    parts = [
+        "//! Floating-point tables of SBR and parametric stereo, written by `tools/gen_tables.py`. Do not",
+        "//! edit by hand.",
+        "",
+        "#![allow(clippy::unreadable_literal, clippy::excessive_precision)]",
+        "",
+    ]
+    cis = lambda a: complex(math.cos(a), math.sin(a))
+    pi = math.pi
+    emit_complex(parts, "FFT_TW", "`exp(2*pi*i*j/64)`.", [cis(2 * pi * j / 64) for j in range(64)])
+    emit_complex(parts, "ROT64", "`exp(i*pi*n/64)`.", [cis(pi * n / 64) for n in range(32)])
+    emit_complex(parts, "ROT128", "`exp(i*pi*n/128)`.", [cis(pi * n / 128) for n in range(64)])
+    emit_complex(
+        parts,
+        "ANALYSIS_POST",
+        "`2 * 32768 * exp(-i*pi*(k + 1/2)/128)`: SBR works on samples in 16-bit PCM range.",
+        [65536.0 * cis(-pi * (k + 0.5) / 128) for k in range(32)],
+    )
+    scale = 1.0 / 64.0 / 32768.0
+    emit_complex(
+        parts,
+        "SYNTHESIS_PRE",
+        "`exp(-255*i*pi*(2k + 1)/256) / 64 / 32768`.",
+        [scale * cis(-255 * pi * (2 * k + 1) / 256) for k in range(64)],
+    )
+    coarse = [2, 4, 7, 10, 14, 18, 25]
+    fine = [2, 4, 6, 8, 10, 13, 16, 19, 22, 25, 30, 35, 40, 45, 50]
+    steps = []
+    for t in (coarse, fine):
+        steps += [-x for x in reversed(t)] + [0] + t
+    icc = [1.0, 0.937, 0.84118, 0.60092, 0.36764, 0.0, -0.589, -1.0]
+    for i, name in enumerate(("MIX_A", "MIX_B")):
+        parts.append(
+            "/// Mixing factors h11, h12, h21, h22 (type %s) for 8 coherences of each of 15 coarse, then 31" % "AB"[i]
+        )
+        parts.append("/// fine, intensity differences.")
+        parts.append(emit(name, [v for s in steps for r in icc for v in mixing(s, r)[i]], 8))
+    g = [0.00746082949812, 0.02270420949825, 0.04546865930473, 0.07266113929591, 0.09885108575264, 0.11793710567217]
+    g = g + [0.125] + g[::-1]
+    emit_complex(
+        parts,
+        "HYBRID8",
+        "The eight-band hybrid filters, 13 taps each, for samples in time order.",
+        [g[j] * cis(2 * pi / 8 * (q + 0.5) * (6 - j)) for q in range(8) for j in range(13)],
+    )
+    centre = [f / 8 for f in (-3, -1, 1, 3, 5, 7, 10, 14, 18, 22)] + [k - 6.5 for k in range(10, 30)]
+    emit_complex(
+        parts,
+        "PHASE",
+        "The decorrelator's fractional delay of each allpass band.",
+        [cis(-pi * 0.39 * f) for f in centre],
+    )
+    emit_complex(
+        parts,
+        "LINK_PHASE",
+        "The fractional delay of each of the three allpass links, band by band.",
+        [cis(-pi * q * f) for f in centre for q in (0.43, 0.75, 0.347)],
+    )
+    with open("src/tables/sbr_generated.rs", "w") as f:
+        f.write("\n".join(parts) + "\n")
+
+
 def main():
+    sbr_tables()
     parts = [
         "//! Floating-point tables, written by `tools/gen_tables.py`. Do not edit by hand.",
         "",

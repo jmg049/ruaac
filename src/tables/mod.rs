@@ -3,6 +3,10 @@
 
 pub(crate) mod generated;
 pub(crate) mod huffman_data;
+#[cfg(feature = "he-aac")]
+pub(crate) mod sbr_data;
+#[cfg(feature = "he-aac")]
+pub(crate) mod sbr_generated;
 
 /// Sampling frequencies by sampling frequency index (ISO/IEC 14496-3 Table 1.18).
 pub(crate) const SAMPLE_RATES: [u32; 13] = [

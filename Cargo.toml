@@ -6,12 +6,15 @@ rust-version = "1.85"
 authors = ["Jack Geraghty <jgeraghty049@gmail.com>"]
 license = "MIT"
 readme = "README.md"
-description = "A pure-Rust AAC-LC decoder and encoder for raw access units (ISO/IEC 14496-3). No FFI; the decoder is no_std + alloc."
+description = "A pure-Rust AAC-LC and HE-AAC decoder, and AAC-LC encoder, for raw access units (ISO/IEC 14496-3). No FFI; the decoder is no_std + alloc."
 repository = "https://github.com/jmg049/ruaac"
 documentation = "https://docs.rs/ruaac"
 keywords = ["aac", "audio", "codec", "decoder", "encoder"]
 categories = ["multimedia::audio", "multimedia::encoding", "no-std"]
 exclude = ["/tests/*", "/benches/*", "/tools/*", "/fuzz/*", "/target/*"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [lib]
 name = "ruaac"
@@ -23,6 +26,10 @@ default = ["std"]
 std = []
 # The encoder without `std`: the same float math from the `libm` crate.
 libm = ["dep:libm"]
+
+# Decoding HE-AAC and HE-AAC v2 (spectral band replication and parametric stereo). Patents on both may
+# be in force where you are; see the README.
+he-aac = []
 
 [dependencies]
 libm = { version = "0.2", optional = true }

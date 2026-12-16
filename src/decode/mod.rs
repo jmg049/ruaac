@@ -1,13 +1,19 @@
-//! The AAC-LC decoder: `raw_data_block()` parsing (ISO/IEC 14496-3 4.4.2.1) and the per-element
-//! decode pipeline.
+//! The AAC decoder: `raw_data_block()` parsing (ISO/IEC 14496-3 4.4.2.1) and the per-element decode
+//! pipeline.
 //!
 //! Per channel element: parse the ICS (or the pair) with every check done at parse time
 //! ([`ics`]), then PNS, mid/side, intensity stereo and TNS ([`tools`]), then the filterbank
-//! ([`synth`]) straight into the caller's output. An SBR decoder will plug in after the filterbank,
-//! fed from the FIL elements' extension payloads that [`AacDecoder::decode`] already locates.
+//! ([`synth`]) straight into the caller's output. With SBR, the filterbank writes the core's samples
+//! to a buffer instead, and [`sbr`] makes the output of them at the end of the access unit, with the
+//! payloads of the fill elements.
 
 mod coupling;
 mod ics;
+#[cfg(feature = "he-aac")]
+mod sbr;
+#[cfg(not(feature = "he-aac"))]
+#[path = "sbr_off.rs"]
+mod sbr;
 mod spectral;
 mod synth;
 pub(crate) mod tools;
@@ -17,19 +23,21 @@ use alloc::vec::Vec;
 
 use self::coupling::Cce;
 use self::ics::{BANDS, Ics, IcsInfo};
+use self::sbr::Sbr;
 use self::synth::{ChannelState, Synth};
 use self::tools::{MsMask, Noise};
 use crate::bits::{BitReader, PADDING};
 use crate::config::{
-    AudioSpecificConfig, ChannelPosition, ElementKind, FRAME_LENGTH, Layout, ProgramConfig, SbrSignal,
+    AudioSpecificConfig, ChannelPosition, ElementKind, FRAME_LENGTH, Layout, MAX_CHANNELS, ProgramConfig, SbrSignal,
 };
-use crate::error::{ConfigError, DecodeError};
+use crate::error::{ConfigError, DecodeError, Unsupported};
 use crate::tables::{BAND_LAYOUTS, BandLayout};
 
 /// Access units to decode and discard before the target after a seek and [`AacDecoder::reset`].
 ///
 /// One access unit rebuilds the transform overlap, so the output from the second access unit on
-/// equals that of a decode from the start of the stream.
+/// equals that of a decode from the start of the stream. HE-AAC needs more:
+/// [`AacDecoder::seek_preroll`] gives the number for a decoder.
 pub const SEEK_PREROLL_FRAMES: usize = 1;
 
 /// Whether an access unit carried spectral band replication (HE-AAC) data.
@@ -38,16 +46,19 @@ pub const SEEK_PREROLL_FRAMES: usize = 1;
 pub enum SbrStatus {
     /// No SBR data: the output is the complete signal.
     Absent,
-    /// SBR data is present (signalled by the config or found in a fill element) and was not
-    /// applied: the output is the AAC-LC core at the core sampling rate, without the high band.
+    /// SBR data is present and was not applied, because the decoder's config does not signal it: the
+    /// output is the AAC-LC core at the core sampling rate, without the high band. Build the decoder
+    /// from the config that [`AudioSpecificConfig::detect_sbr`] returns to apply it.
     NotDecoded,
+    /// The config signals SBR, and the `he-aac` feature is on: the output is the complete signal at the full rate.
+    Decoded,
 }
 
 /// What one call to [`AacDecoder::decode`] produced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct FrameInfo {
-    /// Samples written per channel: always [`FRAME_LENGTH`].
+    /// Samples written per channel: [`AacDecoder::frame_length`].
     pub samples: usize,
     /// Channels written.
     pub channels: usize,
@@ -70,7 +81,10 @@ const ID_END: u32 = 7;
 const EXT_SBR_DATA: u32 = 13;
 const EXT_SBR_DATA_CRC: u32 = 14;
 
-/// A decoder for one AAC-LC stream.
+/// The layout that parametric stereo makes of one channel.
+pub(crate) const STEREO: [ChannelPosition; 2] = [ChannelPosition::FrontLeft, ChannelPosition::FrontRight];
+
+/// A decoder for one AAC-LC or HE-AAC stream.
 ///
 /// Holds the transform overlap of every channel and scratch space allocated once in
 /// [`new`](Self::new); [`decode`](Self::decode) allocates nothing (except once, when a stream with
@@ -93,6 +107,8 @@ pub struct AacDecoder {
     /// A coupling channel appeared without a program config element listing one: decode with
     /// coupling from the next access unit.
     coupling_next: bool,
+    /// SBR, when the config signals it.
+    sbr: Option<Box<Sbr>>,
 }
 
 /// Spectra and coupling channels of one access unit, for the decode with coupling.
@@ -120,7 +136,8 @@ impl AacDecoder {
     ///
     /// # Errors
     ///
-    /// [`ConfigError::InvalidSampleRate`] if the config's band tables cannot be found (a config
+    /// [`Unsupported::HeAac`](crate::Unsupported::HeAac) if the config signals SBR and the `he-aac`
+    /// feature is off. [`ConfigError::InvalidSampleRate`] if the config's band tables cannot be found (a config
     /// built by this crate always has them).
     ///
     /// # Example
@@ -134,6 +151,9 @@ impl AacDecoder {
     /// # Ok(()) }
     /// ```
     pub fn new(config: &AudioSpecificConfig) -> Result<Self, ConfigError> {
+        if cfg!(not(feature = "he-aac")) && matches!(config.sbr, SbrSignal::Present { .. }) {
+            return Err(Unsupported::HeAac.into());
+        }
         let bands = BAND_LAYOUTS
             .get(config.table_index)
             .ok_or(ConfigError::InvalidSampleRate)?;
@@ -159,6 +179,7 @@ impl AacDecoder {
             channels: (0..channels).map(|_| ChannelState::new()).collect(),
             coupling,
             coupling_next: false,
+            sbr: Sbr::new(config).map(Box::new),
         })
     }
 
@@ -172,29 +193,52 @@ impl AacDecoder {
     /// 0 has not yet described its layout in a program config element.
     #[must_use]
     pub fn channels(&self) -> usize {
-        self.channels.len()
+        match &self.sbr {
+            Some(s) if s.is_stereo() => 2,
+            _ => self.channels.len(),
+        }
     }
 
-    /// Output sampling frequency in Hz (the AAC-LC core rate).
+    /// Output sampling frequency in Hz: with SBR the full rate, twice the AAC-LC core's.
     #[must_use]
     pub fn sample_rate(&self) -> u32 {
-        self.config.sample_rate
+        self.config.output_sample_rate()
     }
 
-    /// Samples per channel per access unit: [`FRAME_LENGTH`].
+    /// Samples per channel per access unit: [`FRAME_LENGTH`], or twice that with SBR.
     #[must_use]
     pub fn frame_length(&self) -> usize {
-        FRAME_LENGTH
+        self.config.frame_length()
+    }
+
+    /// Access units to decode and discard before the target after a seek and [`reset`](Self::reset):
+    /// [`SEEK_PREROLL_FRAMES`], or more with SBR, whose envelopes are coded as differences from one
+    /// access unit to the next for a while.
+    ///
+    /// With SBR, the low band then equals that of a decode from the start. So does the high band's
+    /// envelope, if the stream coded one without such differences in those access units; until it
+    /// does, the high band is silent. Its noise differs, as with PNS.
+    #[must_use]
+    pub fn seek_preroll(&self) -> usize {
+        if self.sbr.is_some() {
+            sbr::SEEK_PREROLL
+        } else {
+            SEEK_PREROLL_FRAMES
+        }
     }
 
     /// Position of each output channel, in output order (AAC element order).
     #[must_use]
     pub fn channel_layout(&self) -> &[ChannelPosition] {
-        self.layout.as_ref().map_or(&[], |l| &l.positions)
+        match &self.sbr {
+            Some(s) if s.is_stereo() => &STEREO,
+            _ => self.layout.as_ref().map_or(&[], |l| &l.positions),
+        }
     }
 
-    /// Clears the transform overlap and window state, as at the start of a stream. Call it before
-    /// decoding from a new position after a seek (see [`SEEK_PREROLL_FRAMES`]).
+    /// Clears the transform overlap, window state and SBR signal, as at the start of a stream, and
+    /// keeps the SBR headers, which a stream may send only once. Call it before decoding from a new
+    /// position after a seek (see [`seek_preroll`](Self::seek_preroll)).
     pub fn reset(&mut self) {
         for c in &mut self.channels {
             c.reset();
@@ -204,13 +248,18 @@ impl AacDecoder {
                 cce.state.reset();
             }
         }
+        if let Some(sbr) = &mut self.sbr {
+            sbr.reset();
+        }
         self.noise = Noise { state: Noise::SEED };
     }
 
     /// Decodes one access unit (one `raw_data_block()`) into `out`.
     ///
-    /// `out` receives planar samples: channel `c` in `out[c * 1024..(c + 1) * 1024]`, for
-    /// [`channels`](Self::channels) channels, so it must hold at least `channels() * 1024` values.
+    /// `out` receives planar samples: with `n` the [`frame_length`](Self::frame_length), channel `c`
+    /// is in `out[c * n..(c + 1) * n]`, for [`channels`](Self::channels) channels, so it must hold
+    /// at least `channels() * n` values. Malformed SBR data is not an error: the high band is then
+    /// missing from that access unit.
     ///
     /// # Errors
     ///
@@ -234,6 +283,46 @@ impl AacDecoder {
     /// # Ok(()) }
     /// ```
     pub fn decode(&mut self, access_unit: &[u8], out: &mut [f32]) -> Result<FrameInfo, DecodeError> {
+        let Some(sbr) = &mut self.sbr else {
+            return self.decode_core(access_unit, out);
+        };
+        // The core goes to a buffer of its own; with the layout still to come, the largest.
+        let channels = match self.channels.len() {
+            0 => MAX_CHANNELS,
+            n => n,
+        };
+        let mut core = sbr.begin(channels);
+        let result = self.decode_core(access_unit, &mut core);
+        let (channels, samples, sample_rate) = (self.channels(), self.frame_length(), self.sample_rate());
+        if let Some(sbr) = &mut self.sbr {
+            sbr.end(core);
+            result?;
+            if out.len() < channels * samples {
+                return Err(DecodeError::OutputTooSmall {
+                    needed: channels * samples,
+                    given: out.len(),
+                });
+            }
+            sbr.run(out);
+            return Ok(FrameInfo {
+                samples,
+                channels,
+                sample_rate,
+                sbr: SbrStatus::Decoded,
+            });
+        }
+        result
+    }
+
+    /// Whether the stream has sent SBR data, an SBR header, and parametric stereo, so far. For a
+    /// decoder whose config signals SBR.
+    #[cfg(feature = "he-aac")]
+    pub(crate) fn found(&self) -> (bool, bool, bool) {
+        self.sbr.as_ref().map_or((false, false, false), |s| s.found())
+    }
+
+    /// Decodes the AAC-LC core of one access unit into `out`, 1024 samples a channel.
+    fn decode_core(&mut self, access_unit: &[u8], out: &mut [f32]) -> Result<FrameInfo, DecodeError> {
         let channels = self.channels.len();
         if channels > 0 && out.len() < channels * FRAME_LENGTH {
             return Err(DecodeError::OutputTooSmall {
@@ -262,10 +351,9 @@ impl AacDecoder {
 
     fn decode_block(&mut self, buf: &[u8], len: usize, out: &mut [f32]) -> Result<FrameInfo, DecodeError> {
         let mut br = BitReader::new(buf, len).ok_or(DecodeError::Truncated)?;
-        let mut sbr = match self.config.sbr {
-            SbrSignal::Present { .. } => SbrStatus::NotDecoded,
-            _ => SbrStatus::Absent,
-        };
+        let mut sbr = SbrStatus::Absent;
+        // The channels that a fill element's SBR data is for.
+        let mut last = None;
         let mut seen = [0usize; 3];
         let mut filled = 0u128;
         loop {
@@ -282,6 +370,7 @@ impl AacDecoder {
                         ElementKind::Lfe
                     };
                     let ch = self.slot(kind, tag, &mut seen)?;
+                    last = (id == ID_SCE).then_some((ch, false));
                     let [a, _] = &mut self.ics;
                     a.read(&mut br, self.bands, None)?;
                     tools::pns(a, &mut self.noise, &mut self.noise_saved, None);
@@ -292,12 +381,14 @@ impl AacDecoder {
                 ID_CPE => {
                     let tag = br.read(4) as u8;
                     let ch = self.slot(ElementKind::Cpe, tag, &mut seen)?;
+                    last = Some((ch, true));
                     self.read_pair(&mut br)?;
                     self.output(0, ch, out)?;
                     self.output(1, ch + 1, out)?;
                     filled |= 3 << ch;
                 },
                 ID_CCE => {
+                    last = None;
                     // Not listed by a program config element: read it to stay in step, and
                     // decode with coupling from the next access unit.
                     br.skip(4); // element_instance_tag
@@ -315,7 +406,7 @@ impl AacDecoder {
                         self.adopt_layout(pce.layout, out.len())?;
                     }
                 },
-                ID_FIL => read_fill(&mut br, &mut sbr),
+                ID_FIL => self.read_fill(&mut br, &mut sbr, last),
                 _ => {
                     debug_assert_eq!(id, ID_END);
                     break;
@@ -398,8 +489,32 @@ impl AacDecoder {
         if layout.coupling() || self.coupling_next {
             self.coupling = Some(Box::new(Coupling::new(self.bands, channels)));
         }
+        if let Some(sbr) = &mut self.sbr {
+            sbr.adopt(&layout);
+        }
         self.layout = Some(layout);
         Ok(())
+    }
+
+    /// Reads a fill element after its id. SBR data goes to the element of `channel`, the first
+    /// channel of the element before and whether it is a pair, and is noted in `status`.
+    fn read_fill(&mut self, br: &mut BitReader<'_>, status: &mut SbrStatus, channel: Option<(usize, bool)>) {
+        let mut count = br.read(4) as usize;
+        if count == 15 {
+            count += br.read(8) as usize;
+            count -= 1;
+        }
+        let end = br.pos() + 8 * count;
+        if count > 0 {
+            let extension = br.read(4);
+            if extension == EXT_SBR_DATA || extension == EXT_SBR_DATA_CRC {
+                *status = SbrStatus::NotDecoded;
+                if let (Some(sbr), Some((ch, pair))) = (&mut self.sbr, channel) {
+                    sbr.read(br, ch, extension == EXT_SBR_DATA_CRC, pair, end);
+                }
+            }
+        }
+        br.set_pos(end);
     }
 
     /// Runs the filterbank of ICS scratch `which` into output channel `ch`.
@@ -429,22 +544,6 @@ fn skip_data_stream(br: &mut BitReader<'_>) {
     }
     if align {
         br.byte_align();
-    }
-    br.skip(8 * count);
-}
-
-/// Skips a fill element after its id, noting SBR data in `sbr`.
-fn read_fill(br: &mut BitReader<'_>, sbr: &mut SbrStatus) {
-    let mut count = br.read(4) as usize;
-    if count == 15 {
-        count += br.read(8) as usize;
-        count -= 1;
-    }
-    if count > 0 {
-        let ext = br.peek(4);
-        if ext == EXT_SBR_DATA || ext == EXT_SBR_DATA_CRC {
-            *sbr = SbrStatus::NotDecoded;
-        }
     }
     br.skip(8 * count);
 }
@@ -511,10 +610,9 @@ impl AacDecoder {
         cp: &mut Coupling,
     ) -> Result<FrameInfo, DecodeError> {
         let mut br = BitReader::new(buf, len).ok_or(DecodeError::Truncated)?;
-        let mut sbr = match self.config.sbr {
-            SbrSignal::Present { .. } => SbrStatus::NotDecoded,
-            _ => SbrStatus::Absent,
-        };
+        let mut sbr = SbrStatus::Absent;
+        // The channels that a fill element's SBR data is for.
+        let mut last = None;
         let mut seen = [0usize; 3];
         let mut filled = 0u128;
         cp.elements.clear();
@@ -535,6 +633,7 @@ impl AacDecoder {
                         ElementKind::Lfe
                     };
                     let ch = self.slot(kind, tag, &mut seen)?;
+                    last = (id == ID_SCE).then_some((ch, false));
                     let a = cp.store.get_mut(ch).ok_or(DecodeError::LayoutMismatch)?;
                     a.read(&mut br, self.bands, None)?;
                     tools::pns(a, &mut self.noise, &mut self.noise_saved, None);
@@ -544,6 +643,7 @@ impl AacDecoder {
                 ID_CPE => {
                     let tag = br.read(4) as u8;
                     let ch = self.slot(ElementKind::Cpe, tag, &mut seen)?;
+                    last = Some((ch, true));
                     let pair = cp.store.get_mut(ch..ch + 2).ok_or(DecodeError::LayoutMismatch)?;
                     let [l, r] = pair else {
                         return Err(DecodeError::LayoutMismatch);
@@ -561,6 +661,7 @@ impl AacDecoder {
                     filled |= 3 << ch;
                 },
                 ID_CCE => {
+                    last = None;
                     let tag = usize::from(br.read(4) as u8);
                     let slot = cp.cce.get_mut(tag).ok_or(DecodeError::LayoutMismatch)?;
                     let cce = slot.get_or_insert_with(|| Box::new(Cce::new(self.bands)));
@@ -577,7 +678,7 @@ impl AacDecoder {
                         _ => DecodeError::Malformed("invalid program config element"),
                     })?;
                 },
-                ID_FIL => read_fill(&mut br, &mut sbr),
+                ID_FIL => self.read_fill(&mut br, &mut sbr, last),
                 _ => break,
             }
         }

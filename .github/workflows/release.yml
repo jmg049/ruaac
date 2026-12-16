@@ -83,7 +83,8 @@ jobs:
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
           rustup default "$RUST_TOOLCHAIN"
-      - run: cargo test --release
+      - run: cargo test --release --features he-aac
+      - run: cargo test --features he-aac
       - run: cargo test
 
   dry-run:

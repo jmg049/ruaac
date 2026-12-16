@@ -3,7 +3,7 @@
 [![MSRV](https://img.shields.io/badge/rustc-1.85%2B-orange.svg)](https://blog.rust-lang.org/2025/02/20/Rust-1.85.0.html)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-A pure-Rust AAC-LC decoder and encoder ([ISO/IEC 14496-3](https://www.iso.org/standard/76383.html))
+A pure-Rust AAC-LC and HE-AAC decoder, and AAC-LC encoder ([ISO/IEC 14496-3](https://www.iso.org/standard/76383.html))
 for raw access units: the payload of an MP4 sample or an ADTS frame. No C, no FFI. The decoder is
 `no_std` + `alloc` with no dependencies; the encoder needs `std` (default) or the `libm` feature.
 
@@ -17,10 +17,12 @@ for raw access units: the payload of an MP4 sample or an ADTS frame. No C, no FF
   and intensity stereo, perceptual noise substitution, coupling channel elements (dependent and
   independent switching), and channel configurations 1 to 7, 11, 12 and 14 or a program config
   element with up to 93 channels.
-- HE-AAC (SBR, PS) streams decode as their AAC-LC core at the core sampling rate, and the decoder
-  reports that SBR data was present and not applied. AAC Main, LTP, SSR,
-  960-sample frames and the error-resilient and low-delay object types return an `Unsupported`
-  error.
+- Decodes HE-AAC (spectral band replication, SBR) and HE-AAC v2 (parametric stereo, PS, in the
+  profile's version with 20 parameter bands) at the full rate, with the `he-aac` feature. It is off
+  by default; see [Patents](#patents). `detect_sbr` finds both in streams that do not signal them,
+  which ADTS never does. Without the feature, a config that signals them is an `Unsupported` error.
+- AAC Main, LTP, SSR, 960-sample frames and the error-resilient and low-delay object types return
+  an `Unsupported` error.
 - Containers are not this crate's business: MP4/M4A, ADTS and CAF parsing belong to the caller
   (in this workspace, `audio_samples_io`).
 - Untrusted input never panics. Every length, band limit, codebook number, escape, pulse position
@@ -34,6 +36,8 @@ for raw access units: the payload of an MP4 sample or an ADTS frame. No C, no FF
 ```toml
 [dependencies]
 ruaac = "0.1"
+# or, to decode HE-AAC too:
+# ruaac = { version = "0.1", features = ["he-aac"] }
 ```
 
 ```rust
@@ -157,6 +161,11 @@ Against ffmpeg's native decoder on ffmpeg-encoded streams (8 to 96 kHz, mono to 
 320 kb/s, ADTS and MP4, synthetic signals, music and speech): maximum absolute difference 6e-7,
 about 135 dB SNR. `cargo test` runs these comparisons when ffmpeg is installed.
 
+HE-AAC against ffmpeg on 96 streams of music from fdk-aac (v1 and v2, 16 to 96 kHz, mono to 5.1,
+16 to 160 kb/s): equal lengths, maximum absolute difference 8e-6, SNR at least 94 dB after the
+first two access units. Pure tones make SBR's prediction ill-conditioned, and there the two differ
+by up to 3e-4.
+
 ## Performance
 
 Ten minutes of AAC-LC at 44.1 kHz (25 841 access units), decoded on one core of an i7-13700KF
@@ -172,7 +181,14 @@ threads of their own even with `-threads 1`.
 | stereo 256 kb/s | 171 ms (165-247) | 250 ms (249-254) | 182 ms | 426 ms | 434 ms |
 | 5.1 384 kb/s | 298 ms (297-305) | 438 ms (436-442) | 308 ms | 595 ms | 606 ms |
 
-ruaac decodes 1.5 times as fast as libavcodec's decoder and 2 to 2.5 times as fast as the ffmpeg
+HE-AAC, two minutes of stereo at 48 kHz, decode only, best of nine runs on the same machine:
+
+| Stream | ruaac | libavcodec |
+|---|---|---|
+| v1, 64 kb/s | 63 ms | 74 ms |
+| v2, 32 kb/s | 65 ms | 71 ms |
+
+ruaac decodes AAC-LC 1.5 times as fast as libavcodec's decoder and 2 to 2.5 times as fast as the ffmpeg
 command line. The spectral decoder reads each Huffman codeword with one table lookup that carries
 its values, sign count and lengths, two codewords per refill of a register bit cache, and
 dequantises through rows of `|q|^(4/3)` with sign masks. The IMDCT has an AVX2 and FMA kernel
@@ -182,9 +198,15 @@ through ffmpeg. `cargo bench --bench decode` repeats the comparison with Criteri
 
 ## Patents
 
-The MPEG-2 and MPEG-4 AAC-LC patents from the 1990s have expired in most jurisdictions. Some
-HE-AAC (SBR and PS) patents may still be in force; this crate implements AAC-LC only, encodes no
-SBR or PS and does not apply them when decoding. Via LA still licenses AAC; check your own situation if you ship a product.
+The MPEG-2 and MPEG-4 AAC-LC patents from the 1990s have expired in most jurisdictions.
+
+HE-AAC is newer. As of December 2026, Google Patents shows most SBR and parametric stereo patents as
+expired, but some as active in the United States into late 2027, such as US 8,116,460 and
+US 7,933,415. Its decoding is therefore behind the `he-aac` feature, which is off by default, and
+none of that code is compiled without it. This crate does not encode HE-AAC.
+
+Via LA still licenses AAC, HE-AAC included, to makers of products that encode or decode it. This is
+not legal advice: check your own situation before you ship a product, above all with `he-aac` on.
 
 ## License
 

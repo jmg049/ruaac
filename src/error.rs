@@ -9,6 +9,8 @@ pub enum Unsupported {
     /// An audio object type other than AAC-LC (or HE-AAC v1/v2 over an AAC-LC core).
     /// The value is the object type number of ISO/IEC 14496-3 Table 1.17.
     ObjectType(u8),
+    /// HE-AAC (SBR, with or without parametric stereo), which needs the `he-aac` feature.
+    HeAac,
     /// A frame length of 960 samples (`frameLengthFlag` set).
     FrameLength960,
     /// Channel configuration 13 (22.2) or a reserved configuration.
@@ -24,7 +26,8 @@ pub enum Unsupported {
 impl fmt::Display for Unsupported {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Unsupported::ObjectType(t) => write!(f, "audio object type {t} is not supported (AAC-LC only)"),
+            Unsupported::ObjectType(t) => write!(f, "audio object type {t} is not supported (AAC-LC and HE-AAC only)"),
+            Unsupported::HeAac => f.write_str("HE-AAC needs the `he-aac` feature"),
             Unsupported::FrameLength960 => f.write_str("960-sample frames are not supported"),
             Unsupported::ChannelConfiguration(c) => write!(f, "channel configuration {c} is not supported"),
             Unsupported::Prediction => f.write_str("prediction data (AAC Main or LTP) is not supported"),

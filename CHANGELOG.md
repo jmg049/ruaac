@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+### Added
+
+- `he-aac` feature, off by default because some patents on it may still be in force (see the README): HE-AAC and HE-AAC v2 decoding, spectral band replication and parametric stereo (the HE-AAC v2 profile's version: 20 parameter bands, no phase parameters), at twice the core's rate or, where the config asks for it, at the core's own. Output equals ffmpeg's to rounding (94 dB or better on 96 real-audio streams from 16 to 96 kHz, mono to 5.1), and decoding is 1.1 to 1.2 times as fast as libavcodec
+- `AudioSpecificConfig::detect_sbr`: finds SBR and parametric stereo in a stream that does not signal them, as no ADTS stream does
+- `AudioSpecificConfig::output_sample_rate`, `AacDecoder::seek_preroll` and `SbrStatus::Decoded`
+
+### Changed
+
+- A config that signals SBR gives the complete signal with the `he-aac` feature: 2048 samples a channel for each access unit, at the full rate, and two channels with parametric stereo. `frame_length`, `channels`, `channel_layout` and `FrameInfo` say so; size buffers with them, not with `FRAME_LENGTH`. Without the feature `AacDecoder::new` returns `Unsupported::HeAac`. Such streams came out at half their rate, without the high band
+
 ## 0.1.0 - 2026-12-15
 
 ### Added

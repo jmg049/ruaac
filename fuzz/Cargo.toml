@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-ruaac = { path = ".." }
+ruaac = { path = "..", features = ["he-aac"] }
 
 [workspace]
 members = ["."]

@@ -1,9 +1,13 @@
 //! `AudioSpecificConfig` (ISO/IEC 14496-3 1.6.2.1), program config elements (4.4.1.1) and channel
 //! layouts.
 
+use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::bits::{BitReader, BitWriter, PADDING};
+#[cfg(not(feature = "he-aac"))]
+use crate::decode::SbrStatus;
+use crate::decode::{AacDecoder, STEREO};
 use crate::error::{ConfigError, Unsupported};
 use crate::tables::{SAMPLE_RATES, sampling_index_for_rate};
 
@@ -11,7 +15,8 @@ use crate::tables::{SAMPLE_RATES, sampling_index_for_rate};
 /// 15 side and 15 back elements, each a channel pair, and 3 LFE channels.
 pub const MAX_CHANNELS: usize = 93;
 
-/// Samples per channel in one AAC-LC access unit.
+/// Samples per channel in one AAC-LC access unit. With SBR the output is twice as long
+/// ([`AacDecoder::frame_length`]).
 pub const FRAME_LENGTH: usize = 1024;
 
 /// AAC-LC audio object type.
@@ -291,11 +296,13 @@ impl ProgramConfig {
 #[non_exhaustive]
 pub enum SbrSignal {
     /// The configuration says nothing about SBR. The stream may still carry SBR data (implicit
-    /// signalling); the decoder reports it per access unit in [`FrameInfo::sbr`](crate::FrameInfo::sbr).
+    /// signalling): [`AudioSpecificConfig::detect_sbr`] finds it, and a decoder reports it per access
+    /// unit in [`FrameInfo::sbr`](crate::FrameInfo::sbr).
     NotSignalled,
     /// The configuration states that the stream has no SBR data.
     Absent,
-    /// The configuration states that the stream carries SBR data (explicit signalling).
+    /// The stream carries SBR data, as the configuration states (explicit signalling) or
+    /// [`AudioSpecificConfig::detect_sbr`] found. The decoder applies it.
     Present {
         /// Output sampling frequency once SBR is applied (normally twice the core rate).
         sample_rate: u32,
@@ -572,6 +579,96 @@ impl AudioSpecificConfig {
         w.finish()
     }
 
+    /// Looks for SBR and parametric stereo data in a stream's first access units, and returns the
+    /// config with what it found.
+    ///
+    /// ADTS has no field for HE-AAC, and an MP4 file may leave it out or state SBR without the
+    /// parametric stereo, so a decoder built from such a config gives the core alone, or one channel
+    /// where there should be two. Pass the access units from the start of the stream, or from any
+    /// point in it. A file starts with everything needed; for a stream joined in the middle, pass
+    /// about a second's worth, since the headers are repeated only now and then. Reading stops at the
+    /// first access unit that settles it.
+    ///
+    /// A config that rules SBR out ([`SbrSignal::Absent`]) is returned as it is. Access units that do
+    /// not decode are passed over.
+    ///
+    /// Without the `he-aac` feature this finds SBR but not parametric stereo, and
+    /// [`AacDecoder::new`](crate::AacDecoder::new) refuses the config.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use ruaac::{AacDecoder, AudioSpecificConfig, SbrSignal};
+    ///
+    /// let config = AudioSpecificConfig::from_adts(1, 7, 1)?; // LC, 22.05 kHz, mono
+    /// let units: [&[u8]; 1] = [&[0x00, 0x00, 0x00, 0x07]]; // plain AAC-LC
+    /// let config = config.detect_sbr(units)?;
+    /// assert_eq!(config.sbr(), SbrSignal::NotSignalled);
+    /// let decoder = AacDecoder::new(&config)?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`AacDecoder::new`](crate::AacDecoder::new).
+    pub fn detect_sbr<'a>(&self, access_units: impl IntoIterator<Item = &'a [u8]>) -> Result<Self, ConfigError> {
+        let (sample_rate, ps) = match self.sbr {
+            SbrSignal::Absent => return Ok(self.clone()),
+            SbrSignal::NotSignalled => (self.sample_rate.saturating_mul(2), false),
+            SbrSignal::Present { sample_rate, ps } => (sample_rate, ps),
+        };
+        let with = |ps| Self {
+            sbr: SbrSignal::Present { sample_rate, ps },
+            ..self.clone()
+        };
+        if ps {
+            return Ok(self.clone());
+        }
+        self.search_sbr(access_units, with)
+    }
+
+    /// The search of [`detect_sbr`](Self::detect_sbr), by decoding; `with` gives the config with SBR,
+    /// and with parametric stereo or not.
+    #[cfg(feature = "he-aac")]
+    fn search_sbr<'a>(
+        &self,
+        access_units: impl IntoIterator<Item = &'a [u8]>,
+        with: impl Fn(bool) -> Self,
+    ) -> Result<Self, ConfigError> {
+        // Parametric stereo needs a mono core; the layout may still be unknown.
+        let mut decoder = AacDecoder::new(&with(false))?;
+        let mut out = vec![0.0; MAX_CHANNELS * 2 * FRAME_LENGTH];
+        for unit in access_units {
+            if decoder.decode(unit, &mut out).is_err() {
+                continue;
+            }
+            let (_, header, ps) = decoder.found();
+            if header && (ps || decoder.channels() != 1) {
+                return Ok(with(ps && decoder.channels() == 1));
+            }
+        }
+        Ok(if decoder.found().0 { with(false) } else { self.clone() })
+    }
+
+    /// Without the decoder for it, the search stops at the first SBR data.
+    #[cfg(not(feature = "he-aac"))]
+    fn search_sbr<'a>(
+        &self,
+        access_units: impl IntoIterator<Item = &'a [u8]>,
+        with: impl Fn(bool) -> Self,
+    ) -> Result<Self, ConfigError> {
+        let mut decoder = AacDecoder::new(&Self {
+            sbr: SbrSignal::NotSignalled,
+            ..self.clone()
+        })?;
+        let mut out = vec![0.0; MAX_CHANNELS * FRAME_LENGTH];
+        let found = access_units
+            .into_iter()
+            .any(|unit| matches!(decoder.decode(unit, &mut out), Ok(info) if info.sbr == SbrStatus::NotDecoded));
+        Ok(if found { with(false) } else { self.clone() })
+    }
+
     /// The audio object type the config signals: 2 (AAC-LC), 5 (HE-AAC) or 29 (HE-AAC v2). The core
     /// decoded by this crate is AAC-LC in every case.
     #[must_use]
@@ -579,11 +676,28 @@ impl AudioSpecificConfig {
         self.signalled_object_type
     }
 
-    /// Sampling frequency of the AAC-LC core in Hz. With SBR, the full output rate is in
-    /// [`sbr`](Self::sbr).
+    /// Sampling frequency of the AAC-LC core in Hz. With SBR, the output has the
+    /// [`output_sample_rate`](Self::output_sample_rate).
     #[must_use]
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
+    }
+
+    /// Sampling frequency of the decoder's output in Hz: with SBR twice the core's, unless the config
+    /// asks for the core's own rate (downsampled SBR).
+    #[must_use]
+    pub fn output_sample_rate(&self) -> u32 {
+        if self.frame_length() == FRAME_LENGTH {
+            self.sample_rate
+        } else {
+            self.sample_rate.saturating_mul(2)
+        }
+    }
+
+    /// Whether the decoder makes two channels of a mono core.
+    pub(crate) fn parametric_stereo(&self) -> bool {
+        matches!(self.sbr, SbrSignal::Present { ps: true, .. })
+            && self.layout.as_ref().is_some_and(|l| l.positions.len() == 1)
     }
 
     /// The sampling frequency index, or `None` for an explicit frequency outside the standard list.
@@ -603,7 +717,7 @@ impl AudioSpecificConfig {
     /// PCE inside the stream (ADTS).
     #[must_use]
     pub fn channels(&self) -> usize {
-        self.layout.as_ref().map_or(0, |l| l.positions.len())
+        self.channel_layout().len()
     }
 
     /// Positions of the output channels, in decoder output order (the AAC element order, for
@@ -611,6 +725,9 @@ impl AudioSpecificConfig {
     /// layout will come from a PCE inside the stream.
     #[must_use]
     pub fn channel_layout(&self) -> &[ChannelPosition] {
+        if self.parametric_stereo() {
+            return &STEREO;
+        }
         self.layout.as_ref().map_or(&[], |l| &l.positions)
     }
 
@@ -620,10 +737,14 @@ impl AudioSpecificConfig {
         self.program_config.as_ref()
     }
 
-    /// Samples per channel in one access unit: always [`FRAME_LENGTH`] (1024).
+    /// Samples per channel the decoder gives for one access unit: [`FRAME_LENGTH`] (1024), or twice
+    /// that with SBR.
     #[must_use]
     pub fn frame_length(&self) -> usize {
-        FRAME_LENGTH
+        match self.sbr {
+            SbrSignal::Present { sample_rate, .. } if sample_rate > self.sample_rate => 2 * FRAME_LENGTH,
+            _ => FRAME_LENGTH,
+        }
     }
 
     /// How the config signals SBR (HE-AAC).

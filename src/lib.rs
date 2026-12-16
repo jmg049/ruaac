@@ -1,4 +1,4 @@
-//! A pure-Rust AAC-LC decoder and encoder for raw access units (ISO/IEC 14496-3).
+//! A pure-Rust AAC-LC and HE-AAC decoder, and AAC-LC encoder, for raw access units (ISO/IEC 14496-3).
 //!
 //! `ruaac` decodes the access units an MP4 sample or an ADTS frame carries into floating-point
 //! PCM, and encodes PCM into such access units. It knows nothing about containers: the caller
@@ -70,28 +70,40 @@
 //! prediction, LTP, SSR and the error-resilient and low-delay object types return
 //! [`Unsupported`] errors.
 //!
-//! HE-AAC (SBR and PS) streams decode as their AAC-LC core at the core sampling rate. The config
-//! ([`AudioSpecificConfig::sbr`]) and each decoded frame ([`FrameInfo::sbr`]) report that SBR data is
-//! present and was not applied.
+//! With the `he-aac` feature, which is off by default, also HE-AAC (object type 5: AAC-LC with
+//! spectral band replication, SBR) and HE-AAC v2 (object type 29: with parametric stereo, PS, too),
+//! at the full rate. The core of such a stream runs at half the rate; [`AacDecoder::frame_length`]
+//! is then 2048 and [`AacDecoder::sample_rate`] the full rate. The decoder does this when the config
+//! signals SBR. Many streams do not signal it, ADTS never, so pass a stream's first access units to
+//! [`AudioSpecificConfig::detect_sbr`] and build the decoder from the config it returns. Parametric
+//! stereo is the version of the HE-AAC v2 profile: 20 parameter bands, without the phase
+//! parameters.
+//!
+//! Without the feature, [`AacDecoder::new`] refuses a config that signals SBR
+//! ([`Unsupported::HeAac`]). A stream that does not signal it decodes as its core, and every
+//! [`FrameInfo`] says [`SbrStatus::NotDecoded`].
 //!
 //! # Output
 //!
-//! [`AacDecoder::decode`] writes planar `f32` samples, one block of [`FRAME_LENGTH`] samples per
-//! channel, in AAC channel order ([`AacDecoder::channel_layout`] names each channel). Full scale is
+//! [`AacDecoder::decode`] writes planar `f32` samples, one block of [`AacDecoder::frame_length`]
+//! samples per channel, in AAC channel order ([`AacDecoder::channel_layout`] names each channel). Full scale is
 //! `[-1, 1]`; values may exceed it slightly where the encoded signal clips.
 //!
 //! # Gapless playback and seeking
 //!
-//! The decoder outputs [`FRAME_LENGTH`] samples for every access unit, including the first. AAC
+//! The decoder outputs [`AacDecoder::frame_length`] samples for every access unit, including the first. AAC
 //! encoders delay their input: the transform overlap of 1024 samples plus any look-ahead (ffmpeg's
 //! encoder writes 1024 priming samples, Apple's 2112). The container records that priming and the
 //! padding at the end (`iTunSMPB`, or an MP4 edit list); the container layer trims them from the
 //! decoded output. The decoder adds no delay of its own beyond the overlap that the priming count
 //! already includes.
 //!
-//! To seek, call [`AacDecoder::reset`], decode [`SEEK_PREROLL_FRAMES`] access unit(s) before the
+//! With SBR the output is a further 962 samples late (481 at the core's rate), which HE-AAC encoders
+//! include in the priming they record.
+//!
+//! To seek, call [`AacDecoder::reset`], decode [`AacDecoder::seek_preroll`] access unit(s) before the
 //! target and discard their output: the samples from then on equal those of a decode from the start
-//! of the stream.
+//! of the stream, except for noise that the decoder makes up (PNS and SBR).
 //!
 //! # Perceptual noise substitution
 //!
