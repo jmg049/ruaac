@@ -35,9 +35,9 @@ for raw access units: the payload of an MP4 sample or an ADTS frame. No C, no FF
 
 ```toml
 [dependencies]
-ruaac = "0.1"
+ruaac = "0.2"
 # or, to decode HE-AAC too:
-# ruaac = { version = "0.1", features = ["he-aac"] }
+# ruaac = { version = "0.2", features = ["he-aac"] }
 ```
 
 ```rust
